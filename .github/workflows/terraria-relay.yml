@@ -163,6 +163,7 @@ jobs:
               return 0
             fi
             git -C "$BACKUP_DIR" commit -m "Backup ${WORLD_NAME} $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            git -C "$BACKUP_DIR" pull --rebase -X ours origin main >/dev/null 2>&1 || true
             git -C "$BACKUP_DIR" push origin main || echo "[backup] ERROR al subir respaldo"
           }
 
@@ -250,7 +251,6 @@ jobs:
               elif [[ "$line" == *"A meteorite has landed!"* ]]; then
                 send_event '{"event":"world_event","emoji":"☄️","label":"¡Un meteorito ha caído!"}'
               elif [[ "$line" == *"Traveling Merchant has arrived!"* ]]; then
-                send_event '{"event":"world_event","emoji":"🧙","label":"¡El Mercader Ambulante ha llegado!"}'
                 send_event '{"event":"npc_arrived","npc":"Traveling Merchant"}'
               elif [[ "$line" =~ $RE_NPC_ARRIVED ]]; then
                 npc="${BASH_REMATCH[1]}"

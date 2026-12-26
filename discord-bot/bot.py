@@ -37,7 +37,6 @@ from sprite_renderer import (
     get_craft_autocomplete,
     get_item_display_name,
     get_item_sprite_filename,
-    get_item_sprite_url,
     get_npc_display_and_file,
     render_chest_grid_png,
     render_craft_card_png,
@@ -94,6 +93,7 @@ IDLE_SHUTDOWN_MINUTES = int(os.environ.get("IDLE_SHUTDOWN_MINUTES", "30") or "30
 PORT = int(os.environ.get("PORT", "8080"))
 
 STATS_PATH = "stats.json"
+STATS_BRANCH = "bot-state"
 
 BOSS_NAME_TO_KEY: dict[str, str] = {
     "king slime": "king_slime",
@@ -482,6 +482,7 @@ class TerrariaBot(discord.Client):
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.web_runner: Optional[web.AppRunner] = None
         self.bg_task: Optional[asyncio.Task] = None
+        self.stats_lock = asyncio.Lock()
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -489,7 +490,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v6).")
+        log.info("Slash commands sincronizados (v6.1).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -697,50 +698,67 @@ class TerrariaBot(discord.Client):
     async def load_stats_from_github(self) -> None:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
             return
-        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}"
+        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}?ref={STATS_BRANCH}"
         try:
             async with self.http_session.get(url, headers=github_headers()) as resp:
-                if resp.status == 200:
+                if resp.status == 404:
+                    fallback_url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}?ref=main"
+                    async with self.http_session.get(fallback_url, headers=github_headers()) as fb:
+                        if fb.status != 200:
+                            return
+                        data = await fb.json()
+                        state.stats_sha = None  # force fresh write to STATS_BRANCH later
+                        branch_used = "main (fallback)"
+                elif resp.status == 200:
                     data = await resp.json()
                     state.stats_sha = data.get("sha")
-                    raw = base64.b64decode(data["content"]).decode("utf-8")
-                    parsed = json.loads(raw)
-                    state.deaths = {k: int(v) for k, v in parsed.get("deaths", {}).items()}
-                    state.last_death = {k: str(v) for k, v in parsed.get("last_death", {}).items()}
-                    state.best_streak_seconds = {
-                        k: float(v) for k, v in parsed.get("best_streak_seconds", {}).items()
+                    branch_used = STATS_BRANCH
+                else:
+                    return
+
+                raw = base64.b64decode(data["content"]).decode("utf-8")
+                parsed = json.loads(raw)
+                state.deaths = {k: int(v) for k, v in parsed.get("deaths", {}).items()}
+                state.last_death = {k: str(v) for k, v in parsed.get("last_death", {}).items()}
+                state.best_streak_seconds = {
+                    k: float(v) for k, v in parsed.get("best_streak_seconds", {}).items()
+                }
+                state.playtime_seconds = {
+                    k: float(v) for k, v in parsed.get("playtime_seconds", {}).items()
+                }
+                state.bosses_defeated = {
+                    k: int(v) for k, v in parsed.get("bosses_defeated", {}).items()
+                }
+                if isinstance(parsed.get("progress"), dict):
+                    state.progress.update(parsed["progress"])
+                if isinstance(parsed.get("user_craft_owned"), dict):
+                    state.user_craft_owned = {
+                        str(uid): [int(x) for x in vals if isinstance(x, int) or str(x).isdigit()]
+                        for uid, vals in parsed["user_craft_owned"].items()
+                        if isinstance(vals, list)
                     }
-                    state.playtime_seconds = {
-                        k: float(v) for k, v in parsed.get("playtime_seconds", {}).items()
-                    }
-                    state.bosses_defeated = {
-                        k: int(v) for k, v in parsed.get("bosses_defeated", {}).items()
-                    }
-                    if isinstance(parsed.get("progress"), dict):
-                        state.progress.update(parsed["progress"])
-                    if isinstance(parsed.get("user_craft_owned"), dict):
-                        state.user_craft_owned = {
-                            str(uid): [int(x) for x in vals if isinstance(x, int) or str(x).isdigit()]
-                            for uid, vals in parsed["user_craft_owned"].items()
-                            if isinstance(vals, list)
-                        }
-                    if parsed.get("world_display_name"):
-                        state.world_display_name = str(parsed["world_display_name"])
-                    if parsed.get("panel_channel_id"):
-                        state.panel_channel_id = int(parsed["panel_channel_id"])
-                    if parsed.get("panel_message_id"):
-                        state.panel_message_id = int(parsed["panel_message_id"])
-                    if parsed.get("base_x") is not None:
-                        state.base_x = int(parsed["base_x"])
-                    if parsed.get("base_y") is not None:
-                        state.base_y = int(parsed["base_y"])
-                    if parsed.get("base_radius_x") is not None:
-                        state.base_radius_x = int(parsed["base_radius_x"])
-                    if parsed.get("base_radius_y") is not None:
-                        state.base_radius_y = int(parsed["base_radius_y"])
-                    if parsed.get("base_mode") in ("ambos", "radio", "nombrados"):
-                        state.base_mode = str(parsed["base_mode"])
-                    log.info("Estadísticas, progreso y panel cargados desde %s/%s.", BACKUP_REPO, STATS_PATH)
+                if parsed.get("world_display_name"):
+                    state.world_display_name = str(parsed["world_display_name"])
+                if parsed.get("panel_channel_id"):
+                    state.panel_channel_id = int(parsed["panel_channel_id"])
+                if parsed.get("panel_message_id"):
+                    state.panel_message_id = int(parsed["panel_message_id"])
+                if parsed.get("base_x") is not None:
+                    state.base_x = int(parsed["base_x"])
+                if parsed.get("base_y") is not None:
+                    state.base_y = int(parsed["base_y"])
+                if parsed.get("base_radius_x") is not None:
+                    state.base_radius_x = int(parsed["base_radius_x"])
+                if parsed.get("base_radius_y") is not None:
+                    state.base_radius_y = int(parsed["base_radius_y"])
+                if parsed.get("base_mode") in ("ambos", "radio", "nombrados"):
+                    state.base_mode = str(parsed["base_mode"])
+                log.info(
+                    "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
+                    BACKUP_REPO,
+                    STATS_PATH,
+                    branch_used,
+                )
         except Exception as exc:
             log.warning("No se pudieron cargar stats desde GitHub: %s", exc)
 
@@ -772,41 +790,58 @@ class TerrariaBot(discord.Client):
     async def save_stats_to_github(self) -> None:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
             return
-        payload_data = {
-            "deaths": state.deaths,
-            "last_death": state.last_death,
-            "best_streak_seconds": {k: round(v, 1) for k, v in state.best_streak_seconds.items()},
-            "playtime_seconds": {k: round(v, 1) for k, v in state.playtime_seconds.items()},
-            "bosses_defeated": state.bosses_defeated,
-            "user_craft_owned": state.user_craft_owned,
-            "world_display_name": state.world_display_name,
-            "progress": state.progress,
-            "panel_channel_id": state.panel_channel_id,
-            "panel_message_id": state.panel_message_id,
-            "base_x": state.base_x,
-            "base_y": state.base_y,
-            "base_radius_x": state.base_radius_x,
-            "base_radius_y": state.base_radius_y,
-            "base_mode": state.base_mode,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        encoded = base64.b64encode(
-            json.dumps(payload_data, indent=2, ensure_ascii=False).encode("utf-8")
-        ).decode("ascii")
-        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}"
-        body: dict = {"message": "Update Terraria stats & progress", "content": encoded, "branch": "main"}
-        if state.stats_sha:
-            body["sha"] = state.stats_sha
-        try:
-            async with self.http_session.put(url, headers=github_headers(), json=body) as resp:
-                if resp.status in (200, 201):
-                    res = await resp.json()
-                    state.stats_sha = res.get("content", {}).get("sha")
-                    state.stats_dirty = False
-                elif resp.status == 409:
-                    await self.load_stats_from_github()
-        except Exception as exc:
-            log.warning("No se pudieron guardar stats en GitHub: %s", exc)
+        async with self.stats_lock:
+            payload_data = {
+                "deaths": state.deaths,
+                "last_death": state.last_death,
+                "best_streak_seconds": {k: round(v, 1) for k, v in state.best_streak_seconds.items()},
+                "playtime_seconds": {k: round(v, 1) for k, v in state.playtime_seconds.items()},
+                "bosses_defeated": state.bosses_defeated,
+                "user_craft_owned": state.user_craft_owned,
+                "world_display_name": state.world_display_name,
+                "progress": state.progress,
+                "panel_channel_id": state.panel_channel_id,
+                "panel_message_id": state.panel_message_id,
+                "base_x": state.base_x,
+                "base_y": state.base_y,
+                "base_radius_x": state.base_radius_x,
+                "base_radius_y": state.base_radius_y,
+                "base_mode": state.base_mode,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            encoded = base64.b64encode(
+                json.dumps(payload_data, indent=2, ensure_ascii=False).encode("utf-8")
+            ).decode("ascii")
+            url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}"
+            for attempt in range(2):
+                body: dict = {
+                    "message": "Update Terraria stats & progress",
+                    "content": encoded,
+                    "branch": STATS_BRANCH,
+                }
+                if state.stats_sha:
+                    body["sha"] = state.stats_sha
+                try:
+                    async with self.http_session.put(url, headers=github_headers(), json=body) as resp:
+                        if resp.status in (200, 201):
+                            res = await resp.json()
+                            state.stats_sha = res.get("content", {}).get("sha")
+                            state.stats_dirty = False
+                            return
+                        if resp.status in (409, 422) and attempt == 0:
+                            # Refresh ONLY the remote SHA — never overwrite in-RAM user toggles
+                            sha_url = f"{url}?ref={STATS_BRANCH}"
+                            async with self.http_session.get(sha_url, headers=github_headers()) as sr:
+                                if sr.status == 200:
+                                    sdata = await sr.json()
+                                    state.stats_sha = sdata.get("sha")
+                            continue
+                        err = await resp.text()
+                        log.warning("Error guardando stats (%s): %s", resp.status, err[:200])
+                        return
+                except Exception as exc:
+                    log.warning("No se pudieron guardar stats en GitHub: %s", exc)
+                    return
 
     async def download_world_bytes(self, filename: str) -> tuple[Optional[bytes], str]:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
@@ -921,7 +956,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v6",
+                "version": "v6.1",
             }
         )
 
@@ -1219,7 +1254,7 @@ async def cmd_panel(interaction: discord.Interaction) -> None:
     state.panel_channel_id = interaction.channel_id
     state.panel_message_id = msg.id
     state.stats_dirty = True
-    await bot.save_stats_to_github()
+    asyncio.create_task(bot.save_stats_to_github())
 
 
 @bot.tree.command(name="prender", description="Enciende el servidor de Terraria en GitHub Actions")
@@ -1619,6 +1654,8 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
         )
         return
 
+    await interaction.response.defer()
+
     if entry["type"] == "boss":
         done = bool(state.progress.get("bosses", {}).get(entry["key"]))
         status_line = "✅ **Ya derrotado en este mundo**" if done else "⬜ **Aún pendiente en este mundo**"
@@ -1649,7 +1686,7 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
         if fname in resolved:
             embed.set_thumbnail(url=resolved[fname])
     embed.set_footer(text=f"Mundo: {state.world_display_name or state.world_name} · /wiki")
-    await interaction.response.send_message(embed=embed, view=view if wiki_page else discord.utils.MISSING)
+    await interaction.followup.send(embed=embed, view=view if wiki_page else discord.utils.MISSING)
 
 
 @bot.tree.command(name="cofres", description="Muestra fotos tipo inventario de los cofres de la base (sin spoilers)")
@@ -1992,13 +2029,18 @@ class CraftTrackerView(discord.ui.View):
             )
         )
 
-    async def _on_toggle_owned(self, interaction: discord.Interaction) -> None:
+    async def _ensure_owner(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
                 f"🔒 Este progreso es de **{self.owner_name}**.\n"
                 "Pulsa **👤 Mi progreso** en el mensaje para abrir tu propia lista guardada.",
                 ephemeral=True,
             )
+            return False
+        return True
+
+    async def _on_toggle_owned(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_owner(interaction):
             return
         await interaction.response.defer()
         selected_ids = {int(v) for v in (interaction.data or {}).get("values", []) if str(v).isdigit()}
@@ -2032,6 +2074,8 @@ class CraftTrackerView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
     async def _on_pick_subrecipe(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_owner(interaction):
+            return
         await interaction.response.defer()
         vals = (interaction.data or {}).get("values", [])
         if not vals:
@@ -2039,6 +2083,8 @@ class CraftTrackerView(discord.ui.View):
         await self._navigate_to(interaction, str(vals[0]), push=True)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_owner(interaction):
+            return
         if len(self.history) <= 1:
             await interaction.response.defer()
             return
@@ -2048,6 +2094,8 @@ class CraftTrackerView(discord.ui.View):
         await self._navigate_to(interaction, prev_item, push=False)
 
     async def _on_next_recipe(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_owner(interaction):
+            return
         await interaction.response.defer()
         self.recipe_idx = (self.recipe_idx + 1) % len(self.recipes)
         ing_names = [i["name"] for i in self.recipes[self.recipe_idx]["ingredients"]]
@@ -2142,6 +2190,7 @@ async def cmd_crafteo(interaction: discord.Interaction, item: str) -> None:
     radio="Radio horizontal en bloques alrededor de la base/spawn (por defecto: 100)",
     x="Coordenada X personalizada de tu base (opcional, vacío = spawn)",
     y="Coordenada Y personalizada de tu base (opcional, vacío = spawn)",
+    reiniciar_spawn="Si es True, vuelve al spawn automático del mundo",
 )
 @app_commands.choices(
     modo=[
@@ -2156,8 +2205,11 @@ async def cmd_base(
     radio: Optional[app_commands.Range[int, 20, 400]] = None,
     x: Optional[int] = None,
     y: Optional[int] = None,
+    reiniciar_spawn: bool = False,
 ) -> None:
+    await interaction.response.defer()
     changed = False
+    warning_note = ""
     if modo is not None:
         state.base_mode = modo.value
         changed = True
@@ -2165,10 +2217,16 @@ async def cmd_base(
         state.base_radius_x = int(radio)
         state.base_radius_y = max(40, int(radio * 0.6))
         changed = True
-    if x is not None and y is not None:
+    if reiniciar_spawn:
+        state.base_x = None
+        state.base_y = None
+        changed = True
+    elif x is not None and y is not None:
         state.base_x = int(x)
         state.base_y = int(y)
         changed = True
+    elif (x is None) != (y is None):
+        warning_note = "\n\n⚠️ **Debes indicar tanto `x` como `y`** para fijar coordenadas personalizadas."
     if changed:
         state.last_chest_snapshot = None  # reset diff baseline for new filter
         state.stats_dirty = True
@@ -2182,10 +2240,11 @@ async def cmd_base(
             f"**Radio:** ±`{state.base_radius_x}` × ±`{state.base_radius_y}` bloques\n"
             f"**Centro:** {origin}\n\n"
             "_`/cofres`, `/buscar-item`, `/crafteo` y el aviso cada 5 min solo miran estos cofres para no hacer spoilers del mapa._"
+            f"{warning_note}"
         ),
         color=0x57F287 if changed else 0x3498DB,
     )
-    await interaction.response.send_message(embed=embed)
+    await interaction.followup.send(embed=embed)
 
 
 if __name__ == "__main__":
