@@ -85,16 +85,22 @@ ITEM_NAMES: dict[int, str] = {
 # Spanish / casual search aliases -> exact English terraria.wiki.gg item names
 SPANISH_TO_ENGLISH_ALIASES: dict[str, str] = {
     "terraspark": "Terraspark Boots",
+    "terrachispa": "Terraspark Boots",
+    "botas de terrachispa": "Terraspark Boots",
     "botas terraspark": "Terraspark Boots",
     "botas de terraspark": "Terraspark Boots",
     "ankh": "Ankh Shield",
+    "cruz ansata": "Ankh Shield",
+    "escudo de cruz ansata": "Ankh Shield",
     "escudo ankh": "Ankh Shield",
     "escudo de ankh": "Ankh Shield",
     "encanto ankh": "Ankh Charm",
     "encanto de ankh": "Ankh Charm",
+    "amuleto de cruz ansata": "Ankh Charm",
     "zenith": "Zenith",
     "cenit": "Zenith",
     "shellphone": "Shellphone",
+    "teleconcha": "Shellphone",
     "telefono": "Cell Phone",
     "teléfono": "Cell Phone",
     "telefono movil": "Cell Phone",
@@ -118,19 +124,19 @@ SPANISH_TO_ENGLISH_ALIASES: dict[str, str] = {
     "escudo de obsidiana": "Obsidian Shield",
 }
 
-# Popular crafting goals shown in /crafteo autocomplete: (display label, wiki English name)
+# Popular crafting goals shown in /crafteo autocomplete: (Spanish display label, wiki English name)
 CRAFT_PRESETS: list[tuple[str, str]] = [
-    ("Zenith", "Zenith"),
-    ("Botas de Terraspark (Terraspark Boots)", "Terraspark Boots"),
-    ("Escudo de Ankh (Ankh Shield)", "Ankh Shield"),
-    ("Shellphone", "Shellphone"),
-    ("Teléfono móvil (Cell Phone)", "Cell Phone"),
-    ("Espada Terra (Terra Blade)", "Terra Blade"),
-    ("Filo de la noche (Night's Edge)", "Night's Edge"),
-    ("Filo de la noche verdadero (True Night's Edge)", "True Night's Edge"),
-    ("Excalibur verdadera (True Excalibur)", "True Excalibur"),
-    ("Botas de chispas de escarcha (Frostspark Boots)", "Frostspark Boots"),
-    ("Botas de lava (Lava Waders)", "Lava Waders"),
+    ("Cénit (Zenith)", "Zenith"),
+    ("Botas de terrachispa (Terraspark)", "Terraspark Boots"),
+    ("Escudo de cruz ansata (Ankh)", "Ankh Shield"),
+    ("Teleconcha (Shellphone)", "Shellphone"),
+    ("Teléfono móvil", "Cell Phone"),
+    ("Espada Terra", "Terra Blade"),
+    ("Filo de la noche", "Night's Edge"),
+    ("Filo de la noche verdadero", "True Night's Edge"),
+    ("Excalibur verdadera", "True Excalibur"),
+    ("Botas de chispas de escarcha", "Frostspark Boots"),
+    ("Botas de lava", "Lava Waders"),
     ("Paquete de globos con herradura", "Bundle of Horseshoe Balloons"),
 ]
 

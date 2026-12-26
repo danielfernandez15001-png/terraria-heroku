@@ -43,13 +43,65 @@ from sprite_renderer import (
     resolve_item_name_en,
     resolve_wiki_image_urls,
     search_item_ids,
+    translate_boss_name,
+    translate_en_item_name,
+    translate_mob_name,
+    translate_station,
     wiki_file_url,
-    wiki_page_url,
+    wiki_page_url_es,
 )
 
 
 def item_label(item_id: int) -> str:
     return get_item_display_name(item_id, ITEM_NAMES)
+
+
+def translate_death_message(player: str, raw_msg: str) -> str:
+    """Translates standard English Terraria server death messages into Spanish."""
+    msg = (raw_msg or "").strip()
+    if not msg:
+        return f"{player} murió."
+    patterns: list[tuple[str, str]] = [
+        (r"was slain by (.+?)\.?$", "{p} fue asesinado por {k}."),
+        (r"was eviscerated by (.+?)\.?$", "{p} fue destripado por {k}."),
+        (r"was murdered by (.+?)\.?$", "{p} fue brutalmente asesinado por {k}."),
+        (r"was smashed by (.+?)\.?$", "{p} fue aplastado por {k}."),
+        (r"was torn to pieces by (.+?)\.?$", "{p} fue hecho pedazos por {k}."),
+        (r"was ripped to shreds by (.+?)\.?$", "{p} fue despedazado por {k}."),
+        (r"was eaten by (.+?)\.?$", "{p} fue devorado por {k}."),
+        (r"was crushed by (.+?)\.?$", "{p} fue aplastado por {k}."),
+        (r"was shredded by (.+?)\.?$", "{p} fue triturado por {k}."),
+        (r"was killed by (.+?)\.?$", "{p} murió a manos de {k}."),
+    ]
+    body = msg[len(player):].strip() if msg.startswith(player) else msg
+    for pat, tmpl in patterns:
+        m = re.search(pat, body, flags=re.I)
+        if m:
+            killer_raw = m.group(1).strip().rstrip(".")
+            # Strip trailing "'s ..." if e.g. "Blue Slime's ..."
+            killer_es = translate_mob_name(killer_raw)
+            return tmpl.format(p=player, k=killer_es)
+
+    low = body.lower()
+    if "was slain" in low:
+        return f"{player} fue asesinado."
+    if "fell to" in low or "didn't bounce" in low:
+        return f"{player} cayó al vacío y murió."
+    if "tried to swim in lava" in low:
+        return f"{player} intentó nadar en lava."
+    if "drowned" in low:
+        return f"{player} se ahogó."
+    if "suffocated" in low:
+        return f"{player} se asfixió."
+    if "was burned" in low or "melted" in low:
+        return f"{player} murió quemado."
+    if "was blown up" in low:
+        return f"{player} explotó en pedazos."
+    if "was frozen" in low:
+        return f"{player} murió congelado."
+    if "became a statistic" in low or "got rekt" in low:
+        return f"{player} no pudo sobrevivir."
+    return msg
 
 
 def chest_display_name(chest: dict) -> str:
@@ -490,7 +542,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v6.1).")
+        log.info("Slash commands sincronizados (v7).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -956,7 +1008,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v6.1",
+                "version": "v7",
             }
         )
 
@@ -1076,31 +1128,34 @@ class TerrariaBot(discord.Client):
         elif event == "player_death":
             player = str(data.get("player", "Jugador")).strip()
             raw_msg = str(data.get("message", f"{player} murió")).strip()
+            es_msg = translate_death_message(player, raw_msg)
             state.update_streak_for_player(player, reset=True)
             state.deaths[player] = state.deaths.get(player, 0) + 1
-            state.last_death[player] = raw_msg[:120]
+            state.last_death[player] = es_msg[:120]
             state.session_deaths += 1
             state.stats_dirty = True
             await self.send_notice(
-                f"💀 **{raw_msg}** *(Total de {player}: {state.deaths[player]})*",
+                f"💀 **{es_msg}** *(Total de {player}: {state.deaths[player]})*",
                 color=0x992D22,
             )
             await self.refresh_panel()
 
         elif event == "boss_awoken":
             boss = str(data.get("boss", "Jefe")).strip()
-            state.active_boss = boss
+            boss_es = translate_boss_name(boss)
+            state.active_boss = boss_es
             await self.send_notice(
-                f"👁️ **¡{boss} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`.",
+                f"👁️ **¡{boss_es} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`.",
                 color=0xE74C3C,
             )
             await self.refresh_panel()
 
         elif event == "boss_defeated":
             boss = str(data.get("boss", "Jefe")).strip()
+            boss_es = translate_boss_name(boss)
             state.active_boss = None
-            state.bosses_defeated[boss] = state.bosses_defeated.get(boss, 0) + 1
-            state.session_bosses.append(boss)
+            state.bosses_defeated[boss_es] = state.bosses_defeated.get(boss_es, 0) + 1
+            state.session_bosses.append(boss_es)
             boss_key = BOSS_NAME_TO_KEY.get(boss.lower())
             if boss_key:
                 state.progress.setdefault("bosses", {})[boss_key] = True
@@ -1108,7 +1163,7 @@ class TerrariaBot(discord.Client):
                     state.progress["hardmode"] = True
             state.stats_dirty = True
             await self.send_notice(
-                f"🏆 **¡{boss} ha sido derrotado!** *(Veces: {state.bosses_defeated[boss]})*",
+                f"🏆 **¡{boss_es} ha sido derrotado!** *(Veces: {state.bosses_defeated[boss_es]})*",
                 color=0xF1C40F,
             )
             await self.refresh_panel()
@@ -1145,7 +1200,7 @@ class TerrariaBot(discord.Client):
                 if isinstance(channel, (discord.TextChannel, discord.Thread)):
                     embed = discord.Embed(
                         title=f"🏠 ¡Llegó {es_name}!",
-                        description=f"**{es_name}** (`{npc_raw}`) ha llegado al mundo {state.world_label()}.",
+                        description=f"**{es_name}** ha llegado al mundo {state.world_label()}.",
                         color=0x57F287,
                         timestamp=datetime.now(timezone.utc),
                     )
@@ -1678,7 +1733,7 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
                 label="Ver en Terraria Wiki",
                 emoji="📖",
                 style=discord.ButtonStyle.link,
-                url=wiki_page_url(wiki_page),
+                url=wiki_page_url_es(wiki_page),
             )
         )
         fname = f"{wiki_page}.png"
@@ -1740,9 +1795,9 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
     await interaction.followup.send(embed=embed, files=files)
 
 
-@bot.tree.command(name="buscar-item", description="Busca un ítem (español, inglés o ID) en los cofres de la base")
+@bot.tree.command(name="buscar-item", description="Busca un ítem en español (o ID) en los cofres de la base")
 @app_commands.describe(
-    item="Nombre en español, inglés (ej: acorn, hermes, oro) o ID numérico",
+    item="Nombre en español (ej: bellota, varita, oro) o ID numérico",
     mundo="Nombre del mundo (por defecto: el actual)",
 )
 async def cmd_buscar_item(
@@ -1767,8 +1822,8 @@ async def cmd_buscar_item(
     matched_ids = search_item_ids(item, ITEM_NAMES)
     if not matched_ids:
         await interaction.followup.send(
-            f"🔍 No reconocí **`{item}`** en el índice de 6,184 ítems.\n"
-            "*(Puedes buscar por nombre en inglés, español o ID numérico.)*"
+            f"🔍 No reconocí **`{item}`** en el índice de 6,185 ítems.\n"
+            "*(Puedes buscar por nombre en español, con o sin tildes, o por ID numérico.)*"
         )
         return
 
@@ -1852,18 +1907,20 @@ async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord
     )
     file = discord.File(io.BytesIO(png), filename="craft.png")
 
-    disp_title = ITEM_NAMES.get(res_id, res_name)
-    title_str = f"{disp_title} ({res_name})" if disp_title != res_name else res_name
+    disp_title = (
+        item_label(res_id) if res_id > 0 else translate_en_item_name(res_name, ITEM_NAMES)
+    )
+    station_es = translate_station(station)
     ready = sum(
         1
         for ing in ingredients
         if (ing.get("id") is not None and int(ing["id"]) in owned)
         or (ing.get("id") is not None and view.base_totals.get(int(ing["id"]), 0) >= int(ing.get("qty", 1)))
     )
-    crumb = " › ".join(view.history[-4:])
+    crumb = " › ".join(translate_en_item_name(h, ITEM_NAMES) for h in view.history[-4:])
     desc_lines = [
         f"👤 **Progreso de:** {view.owner_name} · **{ready}/{len(ingredients)}** piezas listas",
-        f"🔨 **Estación:** `{station}`",
+        f"🔨 **Estación:** `{station_es}`",
     ]
     if len(view.history) > 1:
         desc_lines.append(f"🧭 **Ruta:** `{crumb}`")
@@ -1871,13 +1928,13 @@ async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord
         desc_lines.append(f"🎉 *Ya hay {view.base_totals[res_id]}× en cofres de la base.*")
 
     embed = discord.Embed(
-        title=f"🧪 Crafteo: {title_str}",
+        title=f"🧪 Crafteo: {disp_title}",
         description="\n".join(desc_lines),
         color=0x57F287 if (ingredients and ready == len(ingredients)) else 0xF1C40F,
     )
     embed.set_image(url="attachment://craft.png")
     embed.set_footer(
-        text=f"Base: {view.chest_count} cofre(s) ({view.filter_desc}) · Recetas en vivo de terraria.wiki.gg"
+        text=f"Base: {view.chest_count} cofre(s) ({view.filter_desc}) · Recetas en vivo de la Wiki oficial en español"
     )
     return embed, file
 
@@ -1929,7 +1986,7 @@ class CraftTrackerView(discord.ui.View):
                 continue
             seen_ids.add(iid)
             self.selectable_ids.append(iid)
-            lbl = ITEM_NAMES.get(iid, ing["name"])
+            lbl = item_label(iid)
             qty = int(ing.get("qty", 1))
             if qty > 1:
                 lbl = f"{lbl} x{qty}"
@@ -1967,12 +2024,12 @@ class CraftTrackerView(discord.ui.View):
                 continue
             seen_sub.add(en.lower())
             iid = ing.get("id")
-            lbl = ITEM_NAMES.get(iid, en) if iid is not None else en
+            lbl = item_label(iid) if iid is not None else translate_en_item_name(en, ITEM_NAMES)
             sub_opts.append(
                 discord.SelectOption(
                     label=f"Ver receta: {lbl}"[:95],
                     value=en[:100],
-                    description=en[:95],
+                    description="Ver pasos para fabricar",
                 )
             )
             if len(sub_opts) >= 25:
@@ -2024,7 +2081,7 @@ class CraftTrackerView(discord.ui.View):
                 label="Wiki",
                 emoji="📖",
                 style=discord.ButtonStyle.link,
-                url=wiki_page_url(rec["result"]),
+                url=wiki_page_url_es(rec["result"]),
                 row=2,
             )
         )
@@ -2058,8 +2115,9 @@ class CraftTrackerView(discord.ui.View):
     async def _navigate_to(self, interaction: discord.Interaction, item_en: str, push: bool) -> None:
         new_recs = await fetch_wiki_recipes(bot.http_session, item_en)
         if not new_recs:
+            item_es = translate_en_item_name(item_en, ITEM_NAMES)
             await interaction.followup.send(
-                f"ℹ️ **`{item_en}`** no tiene receta de crafteo (se consigue explorando o como drop).",
+                f"ℹ️ **`{item_es}`** no tiene receta de crafteo (se consigue explorando o como botín).",
                 ephemeral=True,
             )
             return
@@ -2144,7 +2202,7 @@ async def crafteo_autocomplete(
     name="crafteo",
     description="Tracker visual con fotos de la Wiki, sub-recetas y progreso por persona",
 )
-@app_commands.describe(item="Ítem a craftear (ej: Zenith, Terraspark, Ankh, Shellphone, Terra Blade...)")
+@app_commands.describe(item="Ítem a fabricar en español (ej: Cénit, Terraspark, Escudo de cruz ansata, Teleconcha...)")
 @app_commands.autocomplete(item=crafteo_autocomplete)
 async def cmd_crafteo(interaction: discord.Interaction, item: str) -> None:
     await interaction.response.defer(thinking=True)
@@ -2152,15 +2210,16 @@ async def cmd_crafteo(interaction: discord.Interaction, item: str) -> None:
     if not resolved:
         await interaction.followup.send(
             f"❌ No encontré **`{item}`** en el índice de Terraria.\n"
-            "*(Prueba con `Zenith`, `Terraspark Boots`, `Ankh Shield`, `Shellphone` o escribe el nombre en inglés.)*"
+            "*(Prueba con `Cénit`, `Botas de terrachispa`, `Escudo de cruz ansata`, `Teleconcha` o escribe su nombre en español.)*"
         )
         return
-    _, item_en = resolved
+    item_id_res, item_en = resolved
     recipes = await fetch_wiki_recipes(bot.http_session, item_en)
     if not recipes:
+        item_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
         await interaction.followup.send(
-            f"ℹ️ **`{item_en}`** no tiene receta de crafteo en la Wiki.\n"
-            f"🔗 Puedes verlo aquí: {wiki_page_url(item_en)}"
+            f"ℹ️ **`{item_es}`** no tiene receta de fabricación en la Wiki.\n"
+            f"🔗 Puedes verlo aquí: {wiki_page_url_es(item_en)}"
         )
         return
 

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from typing import Optional
 from urllib.parse import quote
 
@@ -21,11 +22,15 @@ log = logging.getLogger("terraria-sprites")
 _INDEX_PATH = os.path.join(os.path.dirname(__file__), "wiki_index.json")
 _CACHE_DIR = "/tmp/terraria_sprites"
 _WIKI_API = "https://terraria.wiki.gg/api.php"
-_UA = {"User-Agent": "TerrariaDiscordBot/1.1 (student-project)"}
+_UA = {"User-Agent": "TerrariaDiscordBot/1.2 (student-project)"}
 
 _ITEMS: dict[str, dict[str, str]] = {}
 _NAME_TO_ID: dict[str, int] = {}
+_ES_TO_ID: dict[str, int] = {}
 _NPCS: dict[str, dict[str, str]] = {}
+_STATIONS: dict[str, str] = {}
+_BOSSES: dict[str, str] = {}
+_MOBS: dict[str, str] = {}
 _MEM_CACHE: dict[str, bytes] = {}
 _URL_CACHE: dict[str, str] = {}
 _RECIPE_CACHE: dict[str, list[dict]] = {}
@@ -34,8 +39,14 @@ _HAS_RECIPE_CACHE: dict[str, bool] = {}
 _ITEM_SUFFIX_RE = re.compile(r"#.*$")
 
 
+def _norm(text: str) -> str:
+    """Lowercases and strips Spanish accents for tolerant search."""
+    decomposed = unicodedata.normalize("NFKD", text.strip().lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
 def _load_index() -> None:
-    global _ITEMS, _NAME_TO_ID, _NPCS
+    global _ITEMS, _NAME_TO_ID, _ES_TO_ID, _NPCS, _STATIONS, _BOSSES, _MOBS
     if _ITEMS:
         return
     try:
@@ -43,13 +54,27 @@ def _load_index() -> None:
             data = json.load(f)
         _ITEMS = data.get("items", {})
         _NPCS = data.get("npcs", {})
+        _STATIONS = data.get("stations", {})
+        _BOSSES = data.get("bosses", {})
+        _MOBS = data.get("mobs", {})
         _NAME_TO_ID = {}
+        _ES_TO_ID = {}
         for iid_str, info in _ITEMS.items():
             if iid_str.isdigit():
+                iid = int(iid_str)
                 name_low = (info.get("n") or "").strip().lower()
                 if name_low and name_low not in _NAME_TO_ID:
-                    _NAME_TO_ID[name_low] = int(iid_str)
-        log.info("Índice wiki cargado: %d ítems, %d NPCs.", len(_ITEMS), len(_NPCS))
+                    _NAME_TO_ID[name_low] = iid
+                es_norm = _norm(info.get("es") or "")
+                if es_norm and es_norm not in _ES_TO_ID:
+                    _ES_TO_ID[es_norm] = iid
+        log.info(
+            "Índice wiki cargado: %d ítems, %d NPCs, %d estaciones, %d jefes.",
+            len(_ITEMS),
+            len(_NPCS),
+            len(_STATIONS),
+            len(_BOSSES),
+        )
     except Exception as exc:
         log.warning("No se pudo cargar wiki_index.json: %s", exc)
 
@@ -65,6 +90,25 @@ def wiki_file_url(filename: str) -> str:
 def wiki_page_url(title: str) -> str:
     clean = title.strip().replace(" ", "_")
     return f"https://terraria.wiki.gg/wiki/{quote(clean)}"
+
+
+def wiki_page_url_es(title_en: str) -> str:
+    """Returns a direct Spanish Terraria Wiki URL when available."""
+    _load_index()
+    clean = title_en.strip()
+    low = clean.lower()
+    iid = _NAME_TO_ID.get(low)
+    if iid is not None:
+        info = _ITEMS.get(str(iid)) or {}
+        es_page = info.get("p") or info.get("es")
+        if es_page:
+            return f"https://terraria.wiki.gg/es/wiki/{quote(es_page.strip().replace(' ', '_'))}"
+    if low in _NPCS and _NPCS[low].get("n"):
+        return f"https://terraria.wiki.gg/es/wiki/{quote(_NPCS[low]['n'].strip().replace(' ', '_'))}"
+    if low in _BOSSES:
+        b = _BOSSES[low].split(" (")[0].strip()
+        return f"https://terraria.wiki.gg/es/wiki/{quote(b.replace(' ', '_'))}"
+    return f"https://terraria.wiki.gg/es/wiki/{quote(clean.replace(' ', '_'))}"
 
 
 def get_item_info(item_id: int) -> Optional[dict[str, str]]:
@@ -92,28 +136,110 @@ def get_item_sprite_url(item_id: int) -> Optional[str]:
 
 
 def get_item_display_name(item_id: int, spanish_map: dict[int, str]) -> str:
+    """Prefers official in-game Spanish from wiki_index.json, then fallback map, then English."""
+    info = get_item_info(item_id)
+    if info and info.get("es"):
+        return info["es"]
     if item_id in spanish_map:
         return spanish_map[item_id]
-    info = get_item_info(item_id)
     if info and info.get("n"):
         return info["n"]
     return f"ID #{item_id}"
 
 
-def search_item_ids(query: str, spanish_map: dict[int, str]) -> set[int]:
-    """Matches item IDs by Spanish name OR English wiki name OR numeric ID."""
+def translate_en_item_name(name_en: str, spanish_map: dict[int, str]) -> str:
+    """Translates English item names (including 'Any ...' recipe groups) into Spanish."""
     _load_index()
-    q = query.strip().lower()
-    if not q:
+    clean = name_en.strip()
+    if not clean:
+        return clean
+    low = clean.lower()
+    if low.startswith("any "):
+        rest = clean[4:].strip()
+        rest_tr = translate_en_item_name(rest, spanish_map)
+        return f"Cualquier {rest_tr}"
+    iid = _NAME_TO_ID.get(low)
+    if iid is not None:
+        return get_item_display_name(iid, spanish_map)
+    if low in _STATIONS:
+        return _STATIONS[low]
+    return clean
+
+
+def translate_station(station_en: str) -> str:
+    """Translates Terraria crafting station strings (single or compound) into Spanish."""
+    _load_index()
+    clean = (station_en or "").strip()
+    if not clean:
+        return "A mano"
+    low = clean.lower()
+    if low in _STATIONS:
+        return _STATIONS[low]
+    # Try splitting compound station lists like "Iron Anvil and Chair" or "Furnace or Hellforge"
+    parts = re.split(r"(\s+(?:and|or)\s+|,\s*)", clean, flags=re.I)
+    if len(parts) > 1:
+        out: list[str] = []
+        for p in parts:
+            pl = p.strip().lower()
+            if pl == "and":
+                out.append(" y ")
+            elif pl == "or":
+                out.append(" o ")
+            elif p.strip() == ",":
+                out.append(", ")
+            elif pl:
+                if pl in _STATIONS:
+                    out.append(_STATIONS[pl])
+                elif pl in _NAME_TO_ID:
+                    out.append(get_item_display_name(_NAME_TO_ID[pl], {}))
+                else:
+                    out.append(p.strip())
+        return "".join(out).strip()
+    iid = _NAME_TO_ID.get(low)
+    if iid is not None:
+        return get_item_display_name(iid, {})
+    return clean
+
+
+def translate_boss_name(boss_en: str) -> str:
+    _load_index()
+    clean = (boss_en or "").strip()
+    return _BOSSES.get(clean.lower(), clean)
+
+
+def translate_mob_name(mob_en: str) -> str:
+    _load_index()
+    clean = (mob_en or "").strip()
+    low = clean.lower()
+    if low in _BOSSES:
+        return _BOSSES[low]
+    if low in _MOBS:
+        return _MOBS[low]
+    if low in _NPCS:
+        return _NPCS[low]["n"]
+    return clean
+
+
+def search_item_ids(query: str, spanish_map: dict[int, str]) -> set[int]:
+    """Matches item IDs by official Spanish name (accent-insensitive), fallback map, English, or numeric ID."""
+    _load_index()
+    raw = query.strip()
+    if not raw:
         return set()
-    if q.isdigit():
-        return {int(q)}
+    if raw.isdigit():
+        return {int(raw)}
+    qn = _norm(raw)
+    ql = raw.lower()
     matches: set[int] = set()
     for iid, es_name in spanish_map.items():
-        if q in es_name.lower():
+        if qn in _norm(es_name):
             matches.add(iid)
     for iid_str, info in _ITEMS.items():
-        if iid_str.isdigit() and q in info.get("n", "").lower():
+        if not iid_str.isdigit():
+            continue
+        es_val = info.get("es") or ""
+        en_val = info.get("n") or ""
+        if (es_val and qn in _norm(es_val)) or ql in en_val.lower():
             matches.add(int(iid_str))
     return matches
 
@@ -123,12 +249,13 @@ def resolve_item_name_en(
     spanish_map: dict[int, str],
     aliases: dict[str, str],
 ) -> Optional[tuple[Optional[int], str]]:
-    """Resolves a user query (ID, Spanish alias, Spanish name, or English name) to (item_id, english_name)."""
+    """Resolves a user query (ID, Spanish alias, official Spanish, fallback map, or English) to (item_id, english_name)."""
     _load_index()
     raw = query.strip()
     if not raw:
         return None
     low = raw.lower()
+    qn = _norm(raw)
 
     if low.isdigit():
         info = _ITEMS.get(low)
@@ -136,39 +263,63 @@ def resolve_item_name_en(
             return int(low), info["n"]
         return None
 
-    # 1. Explicit Spanish aliases
-    if low in aliases:
-        en = aliases[low]
-        return _NAME_TO_ID.get(en.lower()), en
+    # 1. Explicit Spanish aliases (accent-insensitive)
+    for k, en in aliases.items():
+        if _norm(k) == qn:
+            return _NAME_TO_ID.get(en.lower()), en
 
     # 2. Exact English wiki name
     if low in _NAME_TO_ID:
         iid = _NAME_TO_ID[low]
         return iid, _ITEMS[str(iid)]["n"]
 
-    # 3. Exact Spanish ITEM_NAMES match
-    for iid, es_name in spanish_map.items():
-        if es_name.lower() == low:
-            info = _ITEMS.get(str(iid))
-            if info and info.get("n"):
-                return iid, info["n"]
+    # 3. Exact official Spanish name in wiki_index.json
+    if qn in _ES_TO_ID:
+        iid = _ES_TO_ID[qn]
+        return iid, _ITEMS[str(iid)]["n"]
 
-    # 4. Partial Spanish alias
+    # 4. Exact Spanish ITEM_NAMES match
+    for iid, es_name in spanish_map.items():
+        if _norm(es_name) == qn and str(iid) in _ITEMS:
+            return iid, _ITEMS[str(iid)]["n"]
+
+    # 5. Partial Spanish alias
     for k, en in aliases.items():
-        if low in k:
+        if qn in _norm(k):
             return _NAME_TO_ID.get(en.lower()), en
 
-    # 5. Partial Spanish ITEM_NAMES match
+    # 6. Prefix / substring official Spanish match
+    es_prefix: list[tuple[int, str]] = []
+    es_sub: list[tuple[int, str]] = []
+    for iid_str, info in _ITEMS.items():
+        if not iid_str.isdigit():
+            continue
+        es_val = info.get("es") or ""
+        if not es_val:
+            continue
+        en_norm = _norm(es_val)
+        if en_norm.startswith(qn):
+            es_prefix.append((int(iid_str), info["n"]))
+        elif qn in en_norm:
+            es_sub.append((int(iid_str), info["n"]))
+    if es_prefix:
+        es_prefix.sort(key=lambda x: len(_ITEMS[str(x[0])].get("es", x[1])))
+        return es_prefix[0]
+    if es_sub:
+        es_sub.sort(key=lambda x: len(_ITEMS[str(x[0])].get("es", x[1])))
+        return es_sub[0]
+
+    # 7. Partial Spanish ITEM_NAMES match
     es_hits = [
         (iid, _ITEMS[str(iid)]["n"])
         for iid, es_name in spanish_map.items()
-        if low in es_name.lower() and str(iid) in _ITEMS
+        if qn in _norm(es_name) and str(iid) in _ITEMS
     ]
     if es_hits:
         es_hits.sort(key=lambda x: len(x[1]))
         return es_hits[0]
 
-    # 6. Prefix/substring English match (prefer starts-with, then shortest name)
+    # 8. Prefix/substring English match
     en_prefix = [
         (int(k), v["n"])
         for k, v in _ITEMS.items()
@@ -195,39 +346,55 @@ def get_craft_autocomplete(
     presets: list[tuple[str, str]],
     spanish_map: dict[int, str],
 ) -> list[tuple[str, str]]:
-    """Returns up to 25 (display_label, english_name) suggestions."""
+    """Returns up to 25 (Spanish display label, english_name) suggestions."""
     _load_index()
-    q = query.strip().lower()
+    raw = query.strip()
+    qn = _norm(raw)
+    ql = raw.lower()
     out: list[tuple[str, str]] = []
     seen_en: set[str] = set()
 
     for label, en in presets:
-        if not q or q in label.lower() or q in en.lower():
+        if not qn or qn in _norm(label) or ql in en.lower():
             out.append((label[:100], en))
             seen_en.add(en.lower())
         if len(out) >= 25:
             return out
 
-    if not q:
+    if not qn:
         return out
 
-    for iid, es_name in spanish_map.items():
-        if q in es_name.lower() and str(iid) in _ITEMS:
-            en = _ITEMS[str(iid)]["n"]
-            if en.lower() not in seen_en:
-                out.append((f"{es_name} ({en})"[:100], en))
-                seen_en.add(en.lower())
-                if len(out) >= 25:
-                    return out
+    # Search official Spanish names first (accent-insensitive)
+    es_matches: list[tuple[int, str, str]] = []
+    for iid_str, info in _ITEMS.items():
+        if not iid_str.isdigit():
+            continue
+        en = info.get("n") or ""
+        if not en or en.lower() in seen_en:
+            continue
+        es_name = info.get("es") or spanish_map.get(int(iid_str)) or ""
+        if es_name and qn in _norm(es_name):
+            es_matches.append((0 if _norm(es_name).startswith(qn) else 1, es_name, en))
+    es_matches.sort(key=lambda t: (t[0], len(t[1])))
+    for _, es_name, en in es_matches:
+        if en.lower() not in seen_en:
+            out.append((es_name[:100], en))
+            seen_en.add(en.lower())
+        if len(out) >= 25:
+            return out
 
-    en_hits = [
-        v["n"]
-        for k, v in _ITEMS.items()
-        if k.isdigit() and q in v.get("n", "").lower() and v["n"].lower() not in seen_en
-    ]
-    en_hits.sort(key=lambda n: (0 if n.lower().startswith(q) else 1, len(n)))
-    for en in en_hits:
-        out.append((en[:100], en))
+    # Fallback: match English input but display official Spanish label
+    en_hits: list[tuple[int, str, str]] = []
+    for iid_str, info in _ITEMS.items():
+        if not iid_str.isdigit():
+            continue
+        en = info.get("n") or ""
+        if en and en.lower() not in seen_en and ql in en.lower():
+            disp = info.get("es") or spanish_map.get(int(iid_str)) or en
+            en_hits.append((0 if en.lower().startswith(ql) else 1, disp, en))
+    en_hits.sort(key=lambda t: (t[0], len(t[1])))
+    for _, disp, en in en_hits:
+        out.append((disp[:100], en))
         if len(out) >= 25:
             break
     return out
@@ -796,17 +963,19 @@ def render_craft_card_png(
     if not _paste_sprite(img, sprites.get(result_id), hx, hy, hs, pad=10):
         _draw_text_outline(draw, (hx + 8, hy + 18), f"#{result_id}" if result_id else "?", id_font)
 
-    display_title = spanish_map.get(result_id, result_name)
-    if display_title != result_name and len(f"{display_title} ({result_name})") <= 34:
-        header_title = f"{display_title} ({result_name})"
-    else:
-        header_title = display_title
+    display_title = (
+        get_item_display_name(result_id, spanish_map)
+        if result_id > 0
+        else translate_en_item_name(result_name, spanish_map)
+    )
+    header_title = display_title
     if len(header_title) > 36:
         header_title = header_title[:35] + "…"
     _draw_text_outline(draw, (hx + hs + 12, hy + 2), header_title, title_font, fill=(255, 232, 130, 255))
+    station_es = translate_station(station)
     draw.text(
         (hx + hs + 12, hy + 28),
-        f"Estación: {station}  ·  Progreso de: {owner_label[:22]}",
+        f"Estación: {station_es}  ·  Progreso de: {owner_label[:20]}"[:62],
         font=sub_font,
         fill=(195, 208, 240, 255),
     )
@@ -873,9 +1042,13 @@ def render_craft_card_png(
             if not _paste_sprite(img, sprites.get(iid), sx, sy, slot_s, pad=8):
                 _draw_text_outline(draw, (sx + 4, sy + 15), f"#{iid}", id_font)
         else:
-            _draw_text_outline(draw, (sx + 13, sy + 14), "Any", id_font)
+            _draw_text_outline(draw, (sx + 10, sy + 15), "Var.", id_font)
 
-        ing_disp = spanish_map.get(iid, ing_en) if iid is not None else ing_en
+        ing_disp = (
+            get_item_display_name(iid, spanish_map)
+            if iid is not None
+            else translate_en_item_name(ing_en, spanish_map)
+        )
         if qty_req > 1:
             ing_disp = f"{ing_disp} ×{qty_req}"
         if len(ing_disp) > 29:
