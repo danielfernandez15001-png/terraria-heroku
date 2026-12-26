@@ -1,0 +1,49 @@
+{
+  "name": "Terraria Modo Maestro (Heroku + playit.gg)",
+  "description": "Servidor dedicado de Terraria 1.4.6.2 (Modo Maestro) corriendo como worker dyno en Heroku con tunel playit.gg y respaldo automatico en GitHub.",
+  "stack": "container",
+  "formation": {
+    "worker": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  },
+  "env": {
+    "WORLD_NAME": {
+      "description": "Nombre del mundo (archivo .wld)",
+      "value": "Maestro"
+    },
+    "WORLD_SIZE": {
+      "description": "1=Pequeño (recomendado para 512MB RAM), 2=Mediano, 3=Grande",
+      "value": "1"
+    },
+    "DIFFICULTY": {
+      "description": "0=Clásico, 1=Experto, 2=Maestro, 3=Viaje",
+      "value": "2"
+    },
+    "MAX_PLAYERS": {
+      "description": "Máximo de jugadores simultáneos",
+      "value": "4"
+    },
+    "SERVER_PASSWORD": {
+      "description": "Contraseña del servidor (opcional)",
+      "required": false
+    },
+    "PLAYIT_SECRET": {
+      "description": "Secret key de playit.gg para mantener la misma IP/puerto al reiniciar",
+      "required": false
+    },
+    "GITHUB_BACKUP_REPO": {
+      "description": "Repositorio privado de respaldos (ej: tuusuario/terraria-heroku)",
+      "required": false
+    },
+    "GITHUB_TOKEN": {
+      "description": "Token de GitHub (fine-grained o classic) con permiso de escritura en Contents del repo de respaldo",
+      "required": false
+    },
+    "BACKUP_INTERVAL": {
+      "description": "Intervalo en segundos para guardar y respaldar el mundo (900 = 15 min)",
+      "value": "900"
+    }
+  }
+}
