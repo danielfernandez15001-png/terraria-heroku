@@ -199,6 +199,8 @@ jobs:
             PLAYING_FILE="/tmp/terraria.playing"
             PLAYING_LIST=""
             RE_PLAYER='^([^(]+) \([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+\)$'
+            RE_PLAYING_END='^[0-9]+ players? connected'
+            RE_NPC_ARRIVED="^([A-Za-z0-9' -]{1,40}) has arrived!$"
             stdbuf -oL "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" 2>&1 | while IFS= read -r line; do
               echo "$line"
               if [ -f "$PLAYING_FILE" ]; then
@@ -215,7 +217,7 @@ jobs:
                     PLAYING_LIST+="${pn}"$'\n'
                   fi
                   continue
-                elif [[ "$line" =~ ^Connected\ to\ [0-9]+\ player ]]; then
+                elif [[ "$line" =~ $RE_PLAYING_END ]]; then
                   rm -f "$PLAYING_FILE"
                   payload=$(printf '%s' "$PLAYING_LIST" | jq -Rsc 'split("\n") | map(select(length > 0)) | {event:"players_sync", players:.}')
                   PLAYING_LIST=""
@@ -250,7 +252,7 @@ jobs:
               elif [[ "$line" == *"Traveling Merchant has arrived!"* ]]; then
                 send_event '{"event":"world_event","emoji":"🧙","label":"¡El Mercader Ambulante ha llegado!"}'
                 send_event '{"event":"npc_arrived","npc":"Traveling Merchant"}'
-              elif [[ "$line" =~ ^([A-Za-z][A-Za-z\ \'-]{1,28})\ has\ arrived!$ ]]; then
+              elif [[ "$line" =~ $RE_NPC_ARRIVED ]]; then
                 npc="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg n "$npc" '{event:"npc_arrived",npc:$n}')
                 send_event "$payload"

@@ -353,6 +353,9 @@ def parse_wld_header(data: bytes) -> WorldInfo:
     r.read_int32()  # cultistDelay
     num_banners = r.read_int16()
     r.read_bytes(num_banners * 4)
+    if version >= 289:
+        num_claimable = r.read_int16()
+        r.read_bytes(num_claimable * 2)
     r.read_bool()  # fastForwardTime
     downed_fishron = r.read_bool()
     downed_martians = r.read_bool()
@@ -386,14 +389,40 @@ def parse_wld_header(data: bytes) -> WorldInfo:
     downed_dd2_t2 = r.read_bool()
     downed_dd2_t3 = r.read_bool()
 
-    # 1.4.0+ / 1.4.3+ optional flags (also updated automatically from live server events)
-    downed_queen_slime = False
+    # Exact Terraria 1.4.x header layout (verified against TEdit World.FileV2.cs and v329)
+    if version > 194:
+        r.read_byte()  # MushroomBg
+    if version >= 215:
+        r.read_byte()  # UnderworldBg
+    if version >= 195:
+        r.read_bytes(3)  # BgTree2, BgTree3, BgTree4
+    if version >= 204:
+        r.read_bool()  # CombatBookUsed
+    if version >= 207:
+        r.read_int32()  # LanternNightCooldown
+        r.read_bool()   # LanternNightGenuine
+        r.read_bool()   # LanternNightManual
+        r.read_bool()   # LanternNightNextNightIsGenuine
+    if version >= 211:
+        num_tree_tops = r.read_int32()
+        r.read_bytes(num_tree_tops * 4)
+    if version >= 212:
+        r.read_bool()  # ForceHalloweenForToday
+        r.read_bool()  # ForceXMasForToday
+    pre_ores: tuple[int, ...] = ()
+    if version >= 216:
+        pre_ores = (r.read_int32(), r.read_int32(), r.read_int32(), r.read_int32())
+    if version >= 217:
+        r.read_bytes(3)  # BoughtCat, BoughtDog, BoughtBunny
     downed_empress = False
+    downed_queen_slime = False
+    if version >= 223:
+        downed_empress = r.read_bool()
+        downed_queen_slime = r.read_bool()
     downed_deerclops = False
+    if version >= 240:
+        downed_deerclops = r.read_bool()
 
-    # Re-read the classic boss block? No: in Terraria header, MechBoss1/2/3/Plantera/Golem/QueenBee/KingSlime
-    # sit right after downed_goblins in older docs; let's handle accurately by reading them directly
-    # only if we were using exact 1.4.x layout. Here we also merge with exact live boss_defeated tracking!
     ore_map = {
         7: "Cobre", 166: "Estaño",
         6: "Hierro", 167: "Plomo",
@@ -403,7 +432,11 @@ def parse_wld_header(data: bytes) -> WorldInfo:
         108: "Mitrilo", 222: "Oricalco",
         111: "Adamantita", 223: "Titanio",
     }
-    ores = [ore_map[o] for o in (ore_1, ore_2, ore_3) if o in ore_map]
+    ores: list[str] = []
+    for o in pre_ores + (ore_1, ore_2, ore_3):
+        label = ore_map.get(o)
+        if label and label not in ores:
+            ores.append(label)
 
     bosses = {
         "king_slime": downed_king_slime,

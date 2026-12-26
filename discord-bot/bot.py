@@ -23,14 +23,29 @@ from wld_parser import (
     render_world_map_png,
     validate_wld_bytes,
 )
-from wiki_data import CRAFT_RECIPES, ITEM_NAMES, WIKI_ENTRIES
+from wiki_data import (
+    CRAFT_PRESETS,
+    ITEM_NAMES,
+    SPANISH_TO_ENGLISH_ALIASES,
+    WIKI_ENTRIES,
+)
 from sprite_renderer import (
+    check_which_have_recipes,
     fetch_sprites_for_chests,
+    fetch_sprites_for_ids,
+    fetch_wiki_recipes,
+    get_craft_autocomplete,
     get_item_display_name,
+    get_item_sprite_filename,
     get_item_sprite_url,
-    get_npc_display_and_url,
+    get_npc_display_and_file,
     render_chest_grid_png,
+    render_craft_card_png,
+    resolve_item_name_en,
+    resolve_wiki_image_urls,
     search_item_ids,
+    wiki_file_url,
+    wiki_page_url,
 )
 
 
@@ -187,10 +202,12 @@ class ServerState:
     def __init__(self) -> None:
         self.online: bool = False
         self.world_name: str = "Maestro"
+        self.world_display_name: str = ""
         self.world_size: str = "2"
         self.difficulty: str = "2"
         self.max_players: int = 6
         self.players: set[str] = set()
+        self.players_synced: bool = False
         self.player_joined_at: dict[str, datetime] = {}
         self.player_alive_since: dict[str, datetime] = {}
         self.last_event: Optional[str] = None
@@ -216,6 +233,7 @@ class ServerState:
         self.best_streak_seconds: dict[str, float] = {}
         self.playtime_seconds: dict[str, float] = {}
         self.bosses_defeated: dict[str, int] = {}
+        self.user_craft_owned: dict[str, list[int]] = {}
         self.progress: dict = {
             "bosses": {},
             "events": {},
@@ -303,8 +321,13 @@ class ServerState:
             total += max(0.0, (datetime.now(timezone.utc) - joined).total_seconds())
         return total
 
+    def world_label(self) -> str:
+        if self.world_display_name and self.world_display_name.lower() != self.world_name.lower():
+            return f"**{self.world_display_name}** (`{self.world_name}.wld`)"
+        return f"**{self.world_name}**"
+
     def merge_world_info(self, info: WorldInfo) -> None:
-        self.world_name = info.world_name or self.world_name
+        self.world_display_name = info.world_name or self.world_display_name
         self.difficulty = str(info.difficulty)
         if info.width <= 4500:
             self.world_size = "1"
@@ -312,14 +335,8 @@ class ServerState:
             self.world_size = "2"
         else:
             self.world_size = "3"
-        bosses = dict(self.progress.get("bosses", {}))
-        for k, v in info.bosses.items():
-            if v:
-                bosses[k] = True
-            else:
-                bosses.setdefault(k, False)
         self.progress = {
-            "bosses": bosses,
+            "bosses": dict(info.bosses),
             "events": info.events,
             "npcs": info.npcs,
             "hardmode": info.hardmode,
@@ -350,7 +367,13 @@ class ServerState:
         hm_txt = "Hardmode ✅" if self.progress.get("hardmode") else "Pre-Hardmode"
 
         if self.online:
-            names = ", ".join(sorted(self.players)) if self.players else "Nadie conectado ahora"
+            if self.players:
+                names = ", ".join(sorted(self.players))
+                players_val = f"**{len(self.players)}/{self.max_players}** — {names}"
+            elif not self.players_synced:
+                players_val = f"Sincronizando... *(máx {self.max_players})*"
+            else:
+                players_val = f"**0/{self.max_players}** — Nadie conectado ahora"
             embed = discord.Embed(title="🟢 Terraria: EN LÍNEA", color=0x57F287)
             embed.add_field(
                 name="IP / Puerto",
@@ -359,12 +382,12 @@ class ServerState:
             )
             embed.add_field(
                 name="Mundo",
-                value=f"**{self.world_name}** ({self.size_label()} · {self.difficulty_label()} · {hm_txt})",
+                value=f"{self.world_label()} ({self.size_label()} · {self.difficulty_label()} · {hm_txt})",
                 inline=False,
             )
             embed.add_field(
                 name="Jugadores",
-                value=f"**{len(self.players)}/{self.max_players}** — {names}",
+                value=players_val,
                 inline=False,
             )
             embed.add_field(name="Próximo jefe", value=next_txt, inline=False)
@@ -373,10 +396,12 @@ class ServerState:
             if self.active_event:
                 embed.add_field(name="🌙 Evento / alerta", value=self.active_event, inline=True)
             if self.session_started_at:
-                uptime = format_duration(
-                    (datetime.now(timezone.utc) - self.session_started_at).total_seconds()
+                started_ts = int(self.session_started_at.timestamp())
+                embed.add_field(
+                    name="Encendido",
+                    value=f"<t:{started_ts}:R> *(desde <t:{started_ts}:t>)*",
+                    inline=True,
                 )
-                embed.add_field(name="Tiempo encendido", value=uptime, inline=True)
             embed.add_field(name="Muertes hoy", value=str(self.session_deaths), inline=True)
             if self.shutdown_eta:
                 embed.add_field(name="Cierre programado", value=self.shutdown_eta, inline=False)
@@ -385,7 +410,7 @@ class ServerState:
                 title="🔴 Terraria: APAGADO",
                 description=(
                     f"IP: `{SERVER_ADDRESS}` *(v{SERVER_VERSION})*\n"
-                    f"Mundo: **{self.world_name}** ({self.size_label()} · {self.difficulty_label()} · {hm_txt})\n"
+                    f"Mundo: {self.world_label()} ({self.size_label()} · {self.difficulty_label()} · {hm_txt})\n"
                     f"Próximo jefe: {next_txt}\n\n"
                     "Usa **`/prender`** o el botón **🟢 Prender** para iniciar el servidor."
                 ),
@@ -464,7 +489,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v5).")
+        log.info("Slash commands sincronizados (v6).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -493,6 +518,7 @@ class TerrariaBot(discord.Client):
                     if hb_age > 90:
                         state.flush_all_playtimes()
                         state.online = False
+                        state.players_synced = False
                         state.players.clear()
                         state.player_joined_at.clear()
                         state.player_alive_since.clear()
@@ -511,7 +537,7 @@ class TerrariaBot(discord.Client):
                         await self.update_presence()
                         await self.refresh_panel()
 
-                if state.online and len(state.players) == 0:
+                if state.online and state.players_synced and len(state.players) == 0:
                     if state.empty_since is None:
                         state.empty_since = now
                     idle_secs = (now - state.empty_since).total_seconds()
@@ -692,6 +718,14 @@ class TerrariaBot(discord.Client):
                     }
                     if isinstance(parsed.get("progress"), dict):
                         state.progress.update(parsed["progress"])
+                    if isinstance(parsed.get("user_craft_owned"), dict):
+                        state.user_craft_owned = {
+                            str(uid): [int(x) for x in vals if isinstance(x, int) or str(x).isdigit()]
+                            for uid, vals in parsed["user_craft_owned"].items()
+                            if isinstance(vals, list)
+                        }
+                    if parsed.get("world_display_name"):
+                        state.world_display_name = str(parsed["world_display_name"])
                     if parsed.get("panel_channel_id"):
                         state.panel_channel_id = int(parsed["panel_channel_id"])
                     if parsed.get("panel_message_id"):
@@ -724,6 +758,8 @@ class TerrariaBot(discord.Client):
                     runs = data.get("workflow_runs", [])
                     if runs:
                         state.online = True
+                        if state.last_heartbeat is None:
+                            state.last_heartbeat = datetime.now(timezone.utc)
                         started = runs[0].get("run_started_at")
                         if started and state.session_started_at is None:
                             state.session_started_at = datetime.fromisoformat(
@@ -742,6 +778,8 @@ class TerrariaBot(discord.Client):
             "best_streak_seconds": {k: round(v, 1) for k, v in state.best_streak_seconds.items()},
             "playtime_seconds": {k: round(v, 1) for k, v in state.playtime_seconds.items()},
             "bosses_defeated": state.bosses_defeated,
+            "user_craft_owned": state.user_craft_owned,
+            "world_display_name": state.world_display_name,
             "progress": state.progress,
             "panel_channel_id": state.panel_channel_id,
             "panel_message_id": state.panel_message_id,
@@ -881,8 +919,9 @@ class TerrariaBot(discord.Client):
                 "ok": True,
                 "online": state.online,
                 "players": len(state.players),
+                "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v5",
+                "version": "v6",
             }
         )
 
@@ -901,6 +940,7 @@ class TerrariaBot(discord.Client):
 
         if event == "server_started":
             state.online = True
+            state.players_synced = True
             state.players.clear()
             state.player_joined_at.clear()
             state.player_alive_since.clear()
@@ -921,7 +961,7 @@ class TerrariaBot(discord.Client):
             await self.send_notice(
                 f"🟢 **Servidor ENCENDIDO**\n"
                 f"IP: **`{SERVER_ADDRESS}`** *(v{SERVER_VERSION})*\n"
-                f"Mundo: **{state.world_name}** ({state.size_label()} · {state.difficulty_label()})\n"
+                f"Mundo: {state.world_label()} ({state.size_label()} · {state.difficulty_label()})\n"
                 f"Capacidad: **0/{state.max_players}**",
                 color=0x57F287,
             )
@@ -941,6 +981,7 @@ class TerrariaBot(discord.Client):
             reason = str(data.get("reason", "Cierre normal"))
 
             state.online = False
+            state.players_synced = False
             state.players.clear()
             state.player_joined_at.clear()
             state.player_alive_since.clear()
@@ -969,6 +1010,7 @@ class TerrariaBot(discord.Client):
         elif event == "player_join":
             player = str(data.get("player", "Jugador")).strip()
             now = datetime.now(timezone.utc)
+            state.players_synced = True
             state.players.add(player)
             state.session_players.add(player)
             state.player_joined_at[player] = now
@@ -984,6 +1026,7 @@ class TerrariaBot(discord.Client):
 
         elif event == "player_leave":
             player = str(data.get("player", "Jugador")).strip()
+            state.players_synced = True
             state.flush_player_time(player)
             state.players.discard(player)
             if len(state.players) == 0 and state.online:
@@ -1053,7 +1096,11 @@ class TerrariaBot(discord.Client):
         elif event == "npc_arrived":
             npc_raw = str(data.get("npc", "")).strip()
             if npc_raw:
-                es_name, sprite_url = get_npc_display_and_url(npc_raw)
+                es_name, sprite_file = get_npc_display_and_file(npc_raw)
+                sprite_url: Optional[str] = None
+                if sprite_file:
+                    resolved = await resolve_wiki_image_urls(self.http_session, [sprite_file])
+                    sprite_url = resolved.get(sprite_file) or wiki_file_url(sprite_file)
                 channel = self.get_channel(DISCORD_CHANNEL_ID) if DISCORD_CHANNEL_ID else None
                 if channel is None and DISCORD_CHANNEL_ID:
                     try:
@@ -1063,7 +1110,7 @@ class TerrariaBot(discord.Client):
                 if isinstance(channel, (discord.TextChannel, discord.Thread)):
                     embed = discord.Embed(
                         title=f"🏠 ¡Llegó {es_name}!",
-                        description=f"**{es_name}** (`{npc_raw}`) ha llegado al mundo **{state.world_name}**.",
+                        description=f"**{es_name}** (`{npc_raw}`) ha llegado al mundo {state.world_label()}.",
                         color=0x57F287,
                         timestamp=datetime.now(timezone.utc),
                     )
@@ -1075,8 +1122,9 @@ class TerrariaBot(discord.Client):
             raw_list = data.get("players", [])
             if isinstance(raw_list, list):
                 new_players = {str(p).strip() for p in raw_list if str(p).strip()}
-                changed = (new_players != state.players) or (not state.online)
+                changed = (new_players != state.players) or (not state.online) or (not state.players_synced)
                 state.online = True
+                state.players_synced = True
                 for p in new_players - state.players:
                     state.player_joined_at.setdefault(p, now)
                     state.player_alive_since.setdefault(p, now)
@@ -1300,8 +1348,13 @@ async def cmd_progreso(interaction: discord.Interaction) -> None:
 
     hm_flag = "✅ **Activo**" if state.progress.get("hardmode") else "⬜ Aún no"
     evil = state.progress.get("evil") or "—"
+    title_w = (
+        f"{state.world_display_name} ({state.world_name}.wld)"
+        if state.world_display_name and state.world_display_name.lower() != state.world_name.lower()
+        else state.world_name
+    )
     embed = discord.Embed(
-        title=f"📜 Progreso de {state.world_name} ({defeated}/{len(BOSS_ORDER)} jefes)",
+        title=f"📜 Progreso de {title_w} ({defeated}/{len(BOSS_ORDER)} jefes)",
         description=(
             f"**Hardmode:** {hm_flag} · **Maldad:** {evil}\n"
             f"**Siguiente jefe:** {f'➡️ **{next_boss}**' if next_boss else '🏆 **¡Todo completado!**'}"
@@ -1566,7 +1619,6 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
         )
         return
 
-    status_line = ""
     if entry["type"] == "boss":
         done = bool(state.progress.get("bosses", {}).get(entry["key"]))
         status_line = "✅ **Ya derrotado en este mundo**" if done else "⬜ **Aún pendiente en este mundo**"
@@ -1581,8 +1633,23 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
         description=f"{status_line}\n\n{entry['body']}",
         color=color,
     )
-    embed.set_footer(text=f"Mundo: {state.world_name} · /wiki")
-    await interaction.response.send_message(embed=embed)
+    wiki_page = entry.get("wiki_page")
+    view = discord.ui.View()
+    if wiki_page:
+        view.add_item(
+            discord.ui.Button(
+                label="Ver en Terraria Wiki",
+                emoji="📖",
+                style=discord.ButtonStyle.link,
+                url=wiki_page_url(wiki_page),
+            )
+        )
+        fname = f"{wiki_page}.png"
+        resolved = await resolve_wiki_image_urls(bot.http_session, [fname])
+        if fname in resolved:
+            embed.set_thumbnail(url=resolved[fname])
+    embed.set_footer(text=f"Mundo: {state.world_display_name or state.world_name} · /wiki")
+    await interaction.response.send_message(embed=embed, view=view if wiki_page else discord.utils.MISSING)
 
 
 @bot.tree.command(name="cofres", description="Muestra fotos tipo inventario de los cofres de la base (sin spoilers)")
@@ -1693,80 +1760,380 @@ async def cmd_buscar_item(
         description="\n".join(lines),
         color=0x3498DB,
     )
-    thumb_url = get_item_sprite_url(hits[0][1])
-    if thumb_url:
+    fname = get_item_sprite_filename(hits[0][1])
+    if fname:
+        resolved = await resolve_wiki_image_urls(bot.http_session, [fname])
+        thumb_url = resolved.get(fname) or wiki_file_url(fname)
         embed.set_thumbnail(url=thumb_url)
     embed.set_footer(text=f"Solo base ({filter_desc}) · /base para cambiar")
     await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="crafteo", description="Revisa piezas en cofres de la base para Terraspark, Ankh o Zenith")
-@app_commands.choices(
-    receta=[
-        app_commands.Choice(name="Botas de Terraspark", value="terraspark"),
-        app_commands.Choice(name="Escudo de Ankh", value="ankh"),
-        app_commands.Choice(name="Zenith", value="zenith"),
-    ]
-)
-async def cmd_crafteo(
-    interaction: discord.Interaction,
-    receta: app_commands.Choice[str],
-) -> None:
-    await interaction.response.defer(thinking=True)
-    recipe = CRAFT_RECIPES.get(receta.value)
-    if not recipe:
-        await interaction.followup.send("❌ Receta no reconocida.")
-        return
-    filename = state.world_name if state.world_name.endswith(".wld") else f"{state.world_name}.wld"
+async def _load_base_totals_for_world(world_file: str) -> tuple[dict[int, int], str, int]:
+    filename = world_file if world_file.endswith(".wld") else f"{world_file}.wld"
     data, err = await bot.download_world_bytes(filename)
     if not data:
-        await interaction.followup.send(f"❌ {err}")
-        return
+        return {}, err, 0
     chests, filter_desc = await bot.get_base_chests(data)
-    if not chests:
+    totals: dict[int, int] = {}
+    for c in chests:
+        for it in c.get("items") or []:
+            iid = int(it["id"])
+            totals[iid] = totals.get(iid, 0) + int(it["stack"])
+    return totals, filter_desc, len(chests)
+
+
+async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord.Embed, discord.File]:
+    rec = view.recipes[view.recipe_idx]
+    res_name = rec["result"]
+    res_id = int(rec.get("result_id") or 0)
+    station = rec.get("station") or "Mano"
+    ingredients = rec.get("ingredients") or []
+
+    needed_ids: set[int] = set()
+    if res_id > 0:
+        needed_ids.add(res_id)
+    for ing in ingredients:
+        if ing.get("id") is not None:
+            needed_ids.add(int(ing["id"]))
+
+    sprites = await fetch_sprites_for_ids(bot.http_session, needed_ids)
+    owned = set(state.user_craft_owned.get(str(view.owner_id), []))
+
+    png = await asyncio.to_thread(
+        render_craft_card_png,
+        res_name,
+        res_id,
+        station,
+        ingredients,
+        sprites,
+        owned,
+        view.base_totals,
+        view.craftable_names,
+        view.owner_name,
+        ITEM_NAMES,
+    )
+    file = discord.File(io.BytesIO(png), filename="craft.png")
+
+    disp_title = ITEM_NAMES.get(res_id, res_name)
+    title_str = f"{disp_title} ({res_name})" if disp_title != res_name else res_name
+    ready = sum(
+        1
+        for ing in ingredients
+        if (ing.get("id") is not None and int(ing["id"]) in owned)
+        or (ing.get("id") is not None and view.base_totals.get(int(ing["id"]), 0) >= int(ing.get("qty", 1)))
+    )
+    crumb = " › ".join(view.history[-4:])
+    desc_lines = [
+        f"👤 **Progreso de:** {view.owner_name} · **{ready}/{len(ingredients)}** piezas listas",
+        f"🔨 **Estación:** `{station}`",
+    ]
+    if len(view.history) > 1:
+        desc_lines.append(f"🧭 **Ruta:** `{crumb}`")
+    if view.base_totals.get(res_id, 0) > 0:
+        desc_lines.append(f"🎉 *Ya hay {view.base_totals[res_id]}× en cofres de la base.*")
+
+    embed = discord.Embed(
+        title=f"🧪 Crafteo: {title_str}",
+        description="\n".join(desc_lines),
+        color=0x57F287 if (ingredients and ready == len(ingredients)) else 0xF1C40F,
+    )
+    embed.set_image(url="attachment://craft.png")
+    embed.set_footer(
+        text=f"Base: {view.chest_count} cofre(s) ({view.filter_desc}) · Recetas en vivo de terraria.wiki.gg"
+    )
+    return embed, file
+
+
+class CraftTrackerView(discord.ui.View):
+    def __init__(
+        self,
+        owner_id: int,
+        owner_name: str,
+        history: list[str],
+        recipes: list[dict],
+        recipe_idx: int,
+        base_totals: dict[int, int],
+        craftable_names: set[str],
+        filter_desc: str,
+        chest_count: int,
+        world_file: str,
+    ) -> None:
+        super().__init__(timeout=900)
+        self.owner_id = owner_id
+        self.owner_name = owner_name
+        self.history = history
+        self.recipes = recipes
+        self.recipe_idx = recipe_idx % max(1, len(recipes))
+        self.base_totals = base_totals
+        self.craftable_names = craftable_names
+        self.filter_desc = filter_desc
+        self.chest_count = chest_count
+        self.world_file = world_file
+        self.selectable_ids: list[int] = []
+        self._rebuild_components()
+
+    def _rebuild_components(self) -> None:
+        self.clear_items()
+        rec = self.recipes[self.recipe_idx]
+        ingredients = rec.get("ingredients") or []
+        owned = set(state.user_craft_owned.get(str(self.owner_id), []))
+
+        # Row 0: Personal checklist multi-select
+        check_opts: list[discord.SelectOption] = []
+        seen_ids: set[int] = set()
+        self.selectable_ids = []
+        for ing in ingredients:
+            iid = ing.get("id")
+            if iid is None:
+                continue
+            iid = int(iid)
+            if iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            self.selectable_ids.append(iid)
+            lbl = ITEM_NAMES.get(iid, ing["name"])
+            qty = int(ing.get("qty", 1))
+            if qty > 1:
+                lbl = f"{lbl} x{qty}"
+            in_base = self.base_totals.get(iid, 0)
+            desc = f"En base: {in_base}x" if in_base > 0 else "Marca si lo llevas en tu inventario"
+            check_opts.append(
+                discord.SelectOption(
+                    label=lbl[:95],
+                    value=str(iid),
+                    description=desc[:95],
+                    default=(iid in owned),
+                )
+            )
+            if len(check_opts) >= 25:
+                break
+
+        if check_opts:
+            sel_owned = discord.ui.Select(
+                placeholder="✅ Marcar / desmarcar piezas que tienes (tuyo)",
+                min_values=0,
+                max_values=len(check_opts),
+                options=check_opts,
+                row=0,
+            )
+            sel_owned.callback = self._on_toggle_owned
+            self.add_item(sel_owned)
+
+        # Row 1: Drill-down sub-recipes select
+        craft_low = {n.lower() for n in self.craftable_names}
+        sub_opts: list[discord.SelectOption] = []
+        seen_sub: set[str] = set()
+        for ing in ingredients:
+            en = ing["name"]
+            if en.lower() not in craft_low or en.lower() in seen_sub:
+                continue
+            seen_sub.add(en.lower())
+            iid = ing.get("id")
+            lbl = ITEM_NAMES.get(iid, en) if iid is not None else en
+            sub_opts.append(
+                discord.SelectOption(
+                    label=f"Ver receta: {lbl}"[:95],
+                    value=en[:100],
+                    description=en[:95],
+                )
+            )
+            if len(sub_opts) >= 25:
+                break
+
+        if sub_opts:
+            sel_sub = discord.ui.Select(
+                placeholder="🔍 Ver sub-receta paso a paso (Wiki en vivo)",
+                min_values=1,
+                max_values=1,
+                options=sub_opts,
+                row=1,
+            )
+            sel_sub.callback = self._on_pick_subrecipe
+            self.add_item(sel_sub)
+
+        # Row 2: Action buttons (max 5)
+        if len(self.history) > 1:
+            btn_back = discord.ui.Button(
+                label="Volver", emoji="⬅️", style=discord.ButtonStyle.secondary, row=2
+            )
+            btn_back.callback = self._on_back
+            self.add_item(btn_back)
+
+        if len(self.recipes) > 1:
+            btn_alt = discord.ui.Button(
+                label=f"Otra receta ({self.recipe_idx + 1}/{len(self.recipes)})",
+                emoji="🔀",
+                style=discord.ButtonStyle.secondary,
+                row=2,
+            )
+            btn_alt.callback = self._on_next_recipe
+            self.add_item(btn_alt)
+
+        btn_mine = discord.ui.Button(
+            label="Mi progreso", emoji="👤", style=discord.ButtonStyle.primary, row=2
+        )
+        btn_mine.callback = self._on_fork_mine
+        self.add_item(btn_mine)
+
+        btn_refresh = discord.ui.Button(
+            label="Cofres", emoji="🔄", style=discord.ButtonStyle.secondary, row=2
+        )
+        btn_refresh.callback = self._on_refresh_chests
+        self.add_item(btn_refresh)
+
+        self.add_item(
+            discord.ui.Button(
+                label="Wiki",
+                emoji="📖",
+                style=discord.ButtonStyle.link,
+                url=wiki_page_url(rec["result"]),
+                row=2,
+            )
+        )
+
+    async def _on_toggle_owned(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                f"🔒 Este progreso es de **{self.owner_name}**.\n"
+                "Pulsa **👤 Mi progreso** en el mensaje para abrir tu propia lista guardada.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+        selected_ids = {int(v) for v in (interaction.data or {}).get("values", []) if str(v).isdigit()}
+        uid = str(self.owner_id)
+        current = set(state.user_craft_owned.get(uid, []))
+        current.difference_update(self.selectable_ids)
+        current.update(selected_ids)
+        state.user_craft_owned[uid] = sorted(current)
+        state.stats_dirty = True
+        self._rebuild_components()
+        embed, file = await _build_craft_embed_and_file(self)
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+        asyncio.create_task(bot.save_stats_to_github())
+
+    async def _navigate_to(self, interaction: discord.Interaction, item_en: str, push: bool) -> None:
+        new_recs = await fetch_wiki_recipes(bot.http_session, item_en)
+        if not new_recs:
+            await interaction.followup.send(
+                f"ℹ️ **`{item_en}`** no tiene receta de crafteo (se consigue explorando o como drop).",
+                ephemeral=True,
+            )
+            return
+        if push:
+            self.history.append(new_recs[0]["result"])
+        self.recipes = new_recs
+        self.recipe_idx = 0
+        ing_names = [i["name"] for i in new_recs[0]["ingredients"]]
+        self.craftable_names = await check_which_have_recipes(bot.http_session, ing_names)
+        self._rebuild_components()
+        embed, file = await _build_craft_embed_and_file(self)
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    async def _on_pick_subrecipe(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        vals = (interaction.data or {}).get("values", [])
+        if not vals:
+            return
+        await self._navigate_to(interaction, str(vals[0]), push=True)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        if len(self.history) <= 1:
+            await interaction.response.defer()
+            return
+        await interaction.response.defer()
+        self.history.pop()
+        prev_item = self.history[-1]
+        await self._navigate_to(interaction, prev_item, push=False)
+
+    async def _on_next_recipe(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        self.recipe_idx = (self.recipe_idx + 1) % len(self.recipes)
+        ing_names = [i["name"] for i in self.recipes[self.recipe_idx]["ingredients"]]
+        self.craftable_names = await check_which_have_recipes(bot.http_session, ing_names)
+        self._rebuild_components()
+        embed, file = await _build_craft_embed_and_file(self)
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    async def _on_fork_mine(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        new_view = CraftTrackerView(
+            owner_id=interaction.user.id,
+            owner_name=interaction.user.display_name,
+            history=list(self.history),
+            recipes=self.recipes,
+            recipe_idx=self.recipe_idx,
+            base_totals=dict(self.base_totals),
+            craftable_names=set(self.craftable_names),
+            filter_desc=self.filter_desc,
+            chest_count=self.chest_count,
+            world_file=self.world_file,
+        )
+        embed, file = await _build_craft_embed_and_file(new_view)
+        await interaction.followup.send(embed=embed, file=file, view=new_view)
+
+    async def _on_refresh_chests(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        totals, fdesc, ccnt = await _load_base_totals_for_world(self.world_file)
+        if ccnt > 0 or not fdesc.startswith("No encontré"):
+            self.base_totals = totals
+            self.filter_desc = fdesc
+            self.chest_count = ccnt
+        self._rebuild_components()
+        embed, file = await _build_craft_embed_and_file(self)
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+
+async def crafteo_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    opts = get_craft_autocomplete(current, CRAFT_PRESETS, ITEM_NAMES)
+    return [app_commands.Choice(name=label, value=en) for label, en in opts]
+
+
+@bot.tree.command(
+    name="crafteo",
+    description="Tracker visual con fotos de la Wiki, sub-recetas y progreso por persona",
+)
+@app_commands.describe(item="Ítem a craftear (ej: Zenith, Terraspark, Ankh, Shellphone, Terra Blade...)")
+@app_commands.autocomplete(item=crafteo_autocomplete)
+async def cmd_crafteo(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer(thinking=True)
+    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    if not resolved:
         await interaction.followup.send(
-            f"⚠️ No hay cofres en la base ({filter_desc}). Ajusta con **`/base`**."
+            f"❌ No encontré **`{item}`** en el índice de Terraria.\n"
+            "*(Prueba con `Zenith`, `Terraspark Boots`, `Ankh Shield`, `Shellphone` o escribe el nombre en inglés.)*"
+        )
+        return
+    _, item_en = resolved
+    recipes = await fetch_wiki_recipes(bot.http_session, item_en)
+    if not recipes:
+        await interaction.followup.send(
+            f"ℹ️ **`{item_en}`** no tiene receta de crafteo en la Wiki.\n"
+            f"🔗 Puedes verlo aquí: {wiki_page_url(item_en)}"
         )
         return
 
-    item_locs: dict[int, list[str]] = {}
-    item_totals: dict[int, int] = {}
-    for c in chests:
-        c_label = chest_display_name(c)
-        for it in c.get("items") or []:
-            iid = int(it["id"])
-            qty = int(it["stack"])
-            item_totals[iid] = item_totals.get(iid, 0) + qty
-            locs = item_locs.setdefault(iid, [])
-            if len(locs) < 2:
-                locs.append(f"{c_label}")
+    base_totals, filter_desc, chest_count = await _load_base_totals_for_world(state.world_name)
+    ing_names = [i["name"] for i in recipes[0]["ingredients"]]
+    craftable = await check_which_have_recipes(bot.http_session, ing_names)
 
-    final_id = recipe["final_id"]
-    final_qty = item_totals.get(final_id, 0)
-
-    lines: list[str] = []
-    have_count = 0
-    for iid, label in recipe["ingredients"]:
-        qty = item_totals.get(iid, 0)
-        if qty > 0:
-            have_count += 1
-            where = ", ".join(item_locs.get(iid, []))
-            lines.append(f"✅ **{label}** (`{qty}×`) — _{where}_")
-        else:
-            lines.append(f"⬜ {label}")
-
-    header = (
-        f"🎉 **¡Ya tienes {final_qty}× {recipe['title']} en la base!**\n\n"
-        if final_qty > 0
-        else f"Progreso en cofres de la base: **{have_count}/{len(recipe['ingredients'])}** ingredientes\n\n"
+    view = CraftTrackerView(
+        owner_id=interaction.user.id,
+        owner_name=interaction.user.display_name,
+        history=[recipes[0]["result"]],
+        recipes=recipes,
+        recipe_idx=0,
+        base_totals=base_totals,
+        craftable_names=craftable,
+        filter_desc=filter_desc,
+        chest_count=chest_count,
+        world_file=state.world_name,
     )
-    embed = discord.Embed(
-        title=f"🧪 Tracker de crafteo: {recipe['title']}",
-        description=header + "\n".join(lines),
-        color=0x57F287 if final_qty > 0 else 0xF1C40F,
-    )
-    embed.set_footer(text=f"Solo {len(chests)} cofre(s) de la base ({filter_desc}) · sin spoilers")
-    await interaction.followup.send(embed=embed)
+    embed, file = await _build_craft_embed_and_file(view)
+    await interaction.followup.send(embed=embed, file=file, view=view)
 
 
 @bot.tree.command(name="base", description="Configura qué cofres cuentan como 'tu base' (para evitar spoilers)")
