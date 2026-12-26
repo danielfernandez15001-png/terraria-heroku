@@ -163,7 +163,7 @@ log = logging.getLogger("terraria-bot")
 # --- Environment Variables (Heroku Config Vars) ---
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 DISCORD_CHANNEL_ID = int(os.environ.get("DISCORD_CHANNEL_ID", "0") or "0")
-DEFAULT_EXTRA_NOTICE_CHANNELS: list[int] = [1586238679809007707]
+DEFAULT_EXTRA_NOTICE_CHANNELS: list[int] = [1586489146892099614]
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "danielfernandez15001-png/terraria-heroku").strip()
 BACKUP_REPO = os.environ.get(
