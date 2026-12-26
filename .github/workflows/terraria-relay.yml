@@ -20,17 +20,17 @@ on:
         required: false
         default: "6"
       auto_relay:
-        description: "Relevo automático cada ~5h30m (cuidado: gasta minutos si se olvida prendido)"
+        description: "Relevo automático cada ~5h30m"
         required: false
         type: boolean
         default: false
       backup_interval_min:
-        description: "Cada cuántos minutos respaldar el mundo en la rama backups"
+        description: "Cada cuántos minutos respaldar el mundo"
         required: false
         default: "15"
 
 permissions:
-  contents: write
+  contents: read
   actions: write
 
 concurrency:
@@ -51,13 +51,17 @@ jobs:
       BACKUP_INTERVAL_MIN: ${{ inputs.backup_interval_min || '15' }}
       SERVER_PASSWORD: ${{ secrets.SERVER_PASSWORD }}
       PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+      BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+      BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+      BOT_URL: ${{ secrets.BOT_URL }}
+      BOT_AUTH_SECRET: ${{ secrets.BOT_AUTH_SECRET }}
       GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Instalar dependencias
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ca-certificates curl unzip libicu-dev libstdc++6
+          sudo apt-get install -y -qq --no-install-recommends ca-certificates curl jq unzip libicu-dev libstdc++6
 
       - name: Descargar Terraria Dedicated Server y playit.gg
         run: |
@@ -72,30 +76,33 @@ jobs:
             || curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/download/v0.15.26/playit-linux-amd64" -o /usr/local/bin/playit
           chmod +x /usr/local/bin/playit
 
-      - name: Restaurar mundo desde la rama backups
+      - name: Restaurar mundo desde el repositorio privado de respaldos
         run: |
-          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           BACKUP_DIR="$HOME/world-backup"
           rm -rf "$BACKUP_DIR"
 
-          if git clone --depth 1 --branch backups "$REPO_URL" "$BACKUP_DIR" 2>/dev/null; then
+          if [ -z "${BACKUP_REPO}" ] || [ -z "${BACKUP_TOKEN}" ]; then
+            echo "[backup] BACKUP_REPO o BACKUP_TOKEN no configurados. El mundo NO se respaldará fuera de esta sesión."
+            exit 0
+          fi
+
+          REPO_URL="https://x-access-token:${BACKUP_TOKEN}@github.com/${BACKUP_REPO}.git"
+          if git clone --depth 1 --branch main "$REPO_URL" "$BACKUP_DIR" 2>/dev/null; then
             if [ -f "$BACKUP_DIR/${WORLD_NAME}.wld" ]; then
               cp "$BACKUP_DIR/${WORLD_NAME}.wld" "$HOME/worlds/${WORLD_NAME}.wld"
-              echo "Mundo restaurado: ${WORLD_NAME}.wld"
+              echo "[backup] Mundo restaurado desde ${BACKUP_REPO}: ${WORLD_NAME}.wld"
             else
-              echo "Rama backups encontrada, pero no existe ${WORLD_NAME}.wld. Se generará uno nuevo."
+              echo "[backup] No existe ${WORLD_NAME}.wld en ${BACKUP_REPO}. Se creará un mundo nuevo."
             fi
           else
-            echo "Rama backups no existe aún. Se creará al primer guardado."
-            mkdir -p "$BACKUP_DIR"
-            git -C "$BACKUP_DIR" init -b backups
-            git -C "$BACKUP_DIR" remote add origin "$REPO_URL"
+            echo "[backup] No se pudo clonar ${BACKUP_REPO}. Verifica BACKUP_TOKEN."
+            exit 1
           fi
 
           git -C "$BACKUP_DIR" config user.name "terraria-actions-bot"
           git -C "$BACKUP_DIR" config user.email "bot@terraria-relay.local"
 
-      - name: Ejecutar Terraria + playit.gg + Auto-Backup
+      - name: Ejecutar Terraria + playit.gg + Bridge Discord + Auto-Backup
         run: |
           set -euo pipefail
           if [ -z "${PLAYIT_SECRET}" ]; then
@@ -107,6 +114,49 @@ jobs:
           CONFIG_FILE="$HOME/terraria-srv/serverconfig.txt"
           BACKUP_DIR="$HOME/world-backup"
           FIFO="/tmp/terraria.in"
+          SHUTDOWN_FLAG="/tmp/terraria.shutdown"
+          STOP_REASON_FILE="/tmp/terraria.reason"
+          echo "Cierre normal" > "$STOP_REASON_FILE"
+
+          send_event() {
+            if [ -z "${BOT_URL}" ]; then
+              return 0
+            fi
+            local payload="$1"
+            local auth_args=()
+            if [ -n "${BOT_AUTH_SECRET}" ]; then
+              auth_args=(-H "Authorization: Bearer ${BOT_AUTH_SECRET}")
+            fi
+            curl -fsS --max-time 5 -X POST "${BOT_URL%/}/event" \
+              -H "Content-Type: application/json" \
+              "${auth_args[@]}" \
+              -d "$payload" >/dev/null 2>&1 || true
+          }
+
+          push_backup() {
+            if [ -z "${BACKUP_REPO}" ] || [ -z "${BACKUP_TOKEN}" ] || [ ! -f "$WORLD_FILE" ]; then
+              return 0
+            fi
+            cp "$WORLD_FILE" "$BACKUP_DIR/${WORLD_NAME}.wld"
+            git -C "$BACKUP_DIR" add "${WORLD_NAME}.wld"
+            if git -C "$BACKUP_DIR" diff --cached --quiet; then
+              echo "[backup] Sin cambios en ${WORLD_NAME}.wld."
+              return 0
+            fi
+            git -C "$BACKUP_DIR" commit -m "Backup ${WORLD_NAME} $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            git -C "$BACKUP_DIR" push origin main || echo "[backup] ERROR al subir respaldo"
+          }
+
+          echo "[playit] Iniciando túnel TCP hacia 127.0.0.1:7777..."
+          printf 'secret_key = "%s"\n' "${PLAYIT_SECRET}" > "$HOME/.config/playit_gg/playit.toml"
+          playit --secret "${PLAYIT_SECRET}" > /tmp/playit.log 2>&1 &
+          PLAYIT_PID=$!
+          sleep 3
+          if ! kill -0 "$PLAYIT_PID" 2>/dev/null; then
+            echo "[playit] Falló al iniciar. Log:"
+            cat /tmp/playit.log || true
+            exit 1
+          fi
 
           cat > "$CONFIG_FILE" <<EOF
           world=${WORLD_FILE}
@@ -121,74 +171,144 @@ jobs:
           upnp=0
           EOF
 
-          push_backup() {
-            if [ ! -f "$WORLD_FILE" ]; then
-              return 0
-            fi
-            cp "$WORLD_FILE" "$BACKUP_DIR/${WORLD_NAME}.wld"
-            git -C "$BACKUP_DIR" add "${WORLD_NAME}.wld"
-            if git -C "$BACKUP_DIR" diff --cached --quiet; then
-              echo "[backup] Sin cambios nuevos en ${WORLD_NAME}.wld."
-              return 0
-            fi
-            git -C "$BACKUP_DIR" commit -m "Backup ${WORLD_NAME} $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            git -C "$BACKUP_DIR" push -u origin backups || echo "[backup] ERROR al hacer push"
-          }
-
-          echo "[playit] Iniciando túnel TCP hacia 127.0.0.1:7777..."
-          printf 'secret_key = "%s"\n' "${PLAYIT_SECRET}" > "$HOME/.config/playit_gg/playit.toml"
-          playit --secret "${PLAYIT_SECRET}" > /tmp/playit.log 2>&1 &
-          PLAYIT_PID=$!
-          sleep 3
-          if ! kill -0 "$PLAYIT_PID" 2>/dev/null; then
-            echo "[playit] Falló al iniciar. Log:"
-            cat /tmp/playit.log || true
-            exit 1
-          fi
-
-          rm -f "$FIFO"
+          rm -f "$FIFO" "$SHUTDOWN_FLAG"
           mkfifo "$FIFO"
           exec 3<> "$FIFO"
 
-          echo "[terraria] Iniciando Terraria ${TERRARIA_VERSION}: ${WORLD_NAME} (size=${WORLD_SIZE}, difficulty=${DIFFICULTY}, max=${MAX_PLAYERS})..."
-          "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" &
-          TERRARIA_PID=$!
+          echo "[terraria] Iniciando Terraria ${TERRARIA_VERSION}: ${WORLD_NAME} (size=${WORLD_SIZE}, diff=${DIFFICULTY}, max=${MAX_PLAYERS})..."
+          (
+            stdbuf -oL "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" 2>&1 | while IFS= read -r line; do
+              echo "$line"
+              if [[ "$line" == *"Server started"* ]]; then
+                payload=$(jq -nc --arg wn "$WORLD_NAME" --arg ws "$WORLD_SIZE" --arg df "$DIFFICULTY" --arg mp "$MAX_PLAYERS" \
+                  '{event:"server_started",world_name:$wn,world_size:$ws,difficulty:$df,max_players:($mp|tonumber)}')
+                send_event "$payload"
+              elif [[ "$line" =~ ^(.+)\ has\ joined\.$ ]]; then
+                p="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg p "$p" '{event:"player_join",player:$p}')
+                send_event "$payload"
+              elif [[ "$line" =~ ^(.+)\ has\ left\.$ ]]; then
+                p="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg p "$p" '{event:"player_leave",player:$p}')
+                send_event "$payload"
+              fi
+            done
+          ) &
+          TERRARIA_WRAP_PID=$!
 
-          shutdown() {
-            echo "[shutdown] Guardando mundo y apagando..."
-            if kill -0 "$TERRARIA_PID" 2>/dev/null; then
-              echo "save" >&3 || true
-              sleep 5
-              echo "exit" >&3 || true
-              wait "$TERRARIA_PID" 2>/dev/null || true
-            fi
+          shutdown_graceful() {
+            local reason
+            reason=$(cat "$STOP_REASON_FILE" 2>/dev/null || echo "Cierre normal")
+            echo "[shutdown] $reason"
+            echo "say [AVISO] Guardando mundo y cerrando servidor..." >&3 || true
+            sleep 2
+            echo "save" >&3 || true
+            sleep 5
+            echo "exit" >&3 || true
+            sleep 3
+            kill "$TERRARIA_WRAP_PID" 2>/dev/null || true
+            wait "$TERRARIA_WRAP_PID" 2>/dev/null || true
             push_backup || true
             kill "$PLAYIT_PID" 2>/dev/null || true
+            payload=$(jq -nc --arg r "$reason" '{event:"server_stopped",reason:$r}')
+            send_event "$payload"
             exec 3>&- || true
-            rm -f "$FIFO"
+            rm -f "$FIFO" "$SHUTDOWN_FLAG"
           }
-          trap shutdown SIGTERM SIGINT EXIT
+          trap shutdown_graceful SIGTERM SIGINT
 
           START_TS=$(date +%s)
-          MAX_SECONDS=$((5 * 3600 + 30 * 60)) # 5h 30m safe window before GitHub 6h cap
+          LAST_BACKUP_TS=$START_TS
+          MAX_SECONDS=$((5 * 3600 + 30 * 60))       # 5h 30m
+          WARN_5_SECONDS=$((MAX_SECONDS - 300))     # 5 min before close
+          WARN_1_SECONDS=$((MAX_SECONDS - 60))      # 1 min before close
           INTERVAL_SECONDS=$((BACKUP_INTERVAL_MIN * 60))
+          WARNED_5=0
+          WARNED_1=0
 
-          while kill -0 "$TERRARIA_PID" 2>/dev/null; do
-            sleep "$INTERVAL_SECONDS"
-            if kill -0 "$TERRARIA_PID" 2>/dev/null; then
-              echo "[backup] Guardado periódico..."
-              echo "save" >&3 || true
-              sleep 8
-              push_backup || true
-            fi
+          SHUTDOWN_AT=0
+          SHUTDOWN_WARNED_1=0
 
+          while kill -0 "$TERRARIA_WRAP_PID" 2>/dev/null; do
+            sleep 8
             NOW_TS=$(date +%s)
             ELAPSED=$((NOW_TS - START_TS))
+
+            # Poll commands from Discord bot (if configured)
+            if [ -n "${BOT_URL}" ]; then
+              auth_args=()
+              if [ -n "${BOT_AUTH_SECRET}" ]; then
+                auth_args=(-H "Authorization: Bearer ${BOT_AUTH_SECRET}")
+              fi
+              RESP=$(curl -fsS --max-time 4 "${BOT_URL%/}/poll" "${auth_args[@]}" 2>/dev/null || echo '{"commands":[]}')
+              COUNT=$(echo "$RESP" | jq '.commands | length' 2>/dev/null || echo 0)
+              if [ "$COUNT" -gt 0 ]; then
+                for i in $(seq 0 $((COUNT - 1))); do
+                  CTYPE=$(echo "$RESP" | jq -r ".commands[$i].type")
+                  if [ "$CTYPE" = "say" ]; then
+                    MSG=$(echo "$RESP" | jq -r ".commands[$i].message")
+                    echo "say $MSG" >&3 || true
+                  elif [ "$CTYPE" = "shutdown" ]; then
+                    MINS=$(echo "$RESP" | jq -r ".commands[$i].minutes // 0")
+                    if [ "$MINS" -le 0 ]; then
+                      echo "Apagado inmediato desde Discord" > "$STOP_REASON_FILE"
+                      echo "say [AVISO] Apagado inmediato ordenado desde Discord!" >&3 || true
+                      SHUTDOWN_AT=$NOW_TS
+                    else
+                      SHUTDOWN_AT=$((NOW_TS + MINS * 60))
+                      SHUTDOWN_WARNED_1=0
+                      echo "Apagado ordenado desde Discord" > "$STOP_REASON_FILE"
+                      echo "say [AVISO] El servidor se cerrará en ${MINS} minuto(s)!" >&3 || true
+                    fi
+                  fi
+                done
+              fi
+            fi
+
+            # Execute scheduled Discord shutdown countdown
+            if [ "$SHUTDOWN_AT" -gt 0 ]; then
+              REMAIN=$((SHUTDOWN_AT - NOW_TS))
+              if [ "$REMAIN" -le 60 ] && [ "$REMAIN" -gt 0 ] && [ "$SHUTDOWN_WARNED_1" -eq 0 ]; then
+                SHUTDOWN_WARNED_1=1
+                echo "say [AVISO] El servidor se cerrará en 1 minuto! Guardando pronto..." >&3 || true
+                send_event '{"event":"warning","message":"El servidor se cerrará en 1 minuto."}'
+              fi
+              if [ "$NOW_TS" -ge "$SHUTDOWN_AT" ]; then
+                break
+              fi
+            fi
+
+            # Auto-warnings before the 5h30m GitHub Actions limit
+            if [ "$ELAPSED" -ge "$WARN_5_SECONDS" ] && [ "$WARNED_5" -eq 0 ]; then
+              WARNED_5=1
+              echo "say [AVISO] El servidor se cerrará/reiniciará en 5 minutos!" >&3 || true
+              send_event '{"event":"warning","message":"El servidor se cerrará/reiniciará en 5 minutos."}'
+            fi
+            if [ "$ELAPSED" -ge "$WARN_1_SECONDS" ] && [ "$WARNED_1" -eq 0 ]; then
+              WARNED_1=1
+              echo "say [AVISO] 1 minuto para cierre/reinicio. Guardando progreso..." >&3 || true
+              send_event '{"event":"warning","message":"1 minuto para cierre/reinicio. Guardando progreso..."}'
+            fi
             if [ "$ELAPSED" -ge "$MAX_SECONDS" ]; then
-              echo "[relay] Se alcanzaron las 5h 30m. Cerrando limpiamente para relevo..."
+              if [ "$AUTO_RELAY" = "true" ]; then
+                echo "Relevo automático de 5h30m" > "$STOP_REASON_FILE"
+              else
+                echo "Límite de sesión de 5h30m alcanzado" > "$STOP_REASON_FILE"
+              fi
               break
             fi
+
+            # Periodic save & backup to private repo
+            if [ $((NOW_TS - LAST_BACKUP_TS)) -ge "$INTERVAL_SECONDS" ]; then
+              LAST_BACKUP_TS=$NOW_TS
+              echo "[backup] Guardado periódico..."
+              echo "save" >&3 || true
+              sleep 6
+              push_backup || true
+            fi
           done
+
+          shutdown_graceful
 
       - name: Disparar siguiente relevo (si auto_relay = true)
         if: inputs.auto_relay == true
