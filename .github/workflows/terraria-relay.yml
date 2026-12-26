@@ -249,6 +249,11 @@ jobs:
                 send_event '{"event":"world_event","emoji":"☄️","label":"¡Un meteorito ha caído!"}'
               elif [[ "$line" == *"Traveling Merchant has arrived!"* ]]; then
                 send_event '{"event":"world_event","emoji":"🧙","label":"¡El Mercader Ambulante ha llegado!"}'
+                send_event '{"event":"npc_arrived","npc":"Traveling Merchant"}'
+              elif [[ "$line" =~ ^([A-Za-z][A-Za-z\ \'-]{1,28})\ has\ arrived!$ ]]; then
+                npc="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg n "$npc" '{event:"npc_arrived",npc:$n}')
+                send_event "$payload"
               elif [[ "$line" == *"Traveling Merchant has departed!"* ]]; then
                 send_event '{"event":"world_event","emoji":"👋","label":"El Mercader Ambulante se ha ido."}'
               elif [[ "$line" == *"You feel an evil presence watching you..."* ]]; then

@@ -4,6 +4,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py wld_parser.py wiki_data.py ./
+COPY bot.py wld_parser.py wiki_data.py sprite_renderer.py wiki_index.json ./
 
 CMD ["python", "bot.py"]

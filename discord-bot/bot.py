@@ -24,10 +24,18 @@ from wld_parser import (
     validate_wld_bytes,
 )
 from wiki_data import CRAFT_RECIPES, ITEM_NAMES, WIKI_ENTRIES
+from sprite_renderer import (
+    fetch_sprites_for_chests,
+    get_item_display_name,
+    get_item_sprite_url,
+    get_npc_display_and_url,
+    render_chest_grid_png,
+    search_item_ids,
+)
 
 
 def item_label(item_id: int) -> str:
-    return ITEM_NAMES.get(item_id, f"ID #{item_id}")
+    return get_item_display_name(item_id, ITEM_NAMES)
 
 
 def chest_display_name(chest: dict) -> str:
@@ -456,7 +464,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v4.1).")
+        log.info("Slash commands sincronizados (v5).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -874,7 +882,7 @@ class TerrariaBot(discord.Client):
                 "online": state.online,
                 "players": len(state.players),
                 "address": SERVER_ADDRESS,
-                "version": "v4.1",
+                "version": "v5",
             }
         )
 
@@ -1041,6 +1049,27 @@ class TerrariaBot(discord.Client):
                 state.stats_dirty = True
             await self.send_notice(f"{emoji} **{label}**", color=0xE67E22)
             await self.refresh_panel()
+
+        elif event == "npc_arrived":
+            npc_raw = str(data.get("npc", "")).strip()
+            if npc_raw:
+                es_name, sprite_url = get_npc_display_and_url(npc_raw)
+                channel = self.get_channel(DISCORD_CHANNEL_ID) if DISCORD_CHANNEL_ID else None
+                if channel is None and DISCORD_CHANNEL_ID:
+                    try:
+                        channel = await self.fetch_channel(DISCORD_CHANNEL_ID)
+                    except Exception:
+                        channel = None
+                if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                    embed = discord.Embed(
+                        title=f"🏠 ¡Llegó {es_name}!",
+                        description=f"**{es_name}** (`{npc_raw}`) ha llegado al mundo **{state.world_name}**.",
+                        color=0x57F287,
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    if sprite_url:
+                        embed.set_thumbnail(url=sprite_url)
+                    await channel.send(embed=embed)
 
         elif event == "players_sync":
             raw_list = data.get("players", [])
@@ -1556,7 +1585,7 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="cofres", description="Lista solo los cofres de la base (sin spoilers del resto del mundo)")
+@bot.tree.command(name="cofres", description="Muestra fotos tipo inventario de los cofres de la base (sin spoilers)")
 @app_commands.describe(mundo="Nombre del mundo (por defecto: el actual)")
 async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = None) -> None:
     await interaction.response.defer(thinking=True)
@@ -1578,9 +1607,17 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
     named = [c for c in non_empty if c.get("name")]
     unnamed = [c for c in non_empty if not c.get("name")]
     ordered = named + unnamed
+    to_render = ordered[:10]  # Discord max 10 files per message
+
+    files: list[discord.File] = []
+    if to_render:
+        sprites = await fetch_sprites_for_chests(bot.http_session, to_render)
+        for idx, c in enumerate(to_render, 1):
+            png = await asyncio.to_thread(render_chest_grid_png, c, sprites)
+            files.append(discord.File(io.BytesIO(png), filename=f"cofre_{idx}_{c['x']}_{c['y']}.png"))
 
     lines: list[str] = []
-    for c in ordered[:20]:
+    for c in ordered[:15]:
         total_stacks = len(c["items"])
         total_qty = sum(it["stack"] for it in c["items"])
         preview = ", ".join(
@@ -1588,8 +1625,7 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
         )
         if total_stacks > 3:
             preview += "…"
-        label = f"**{chest_display_name(c)}**"
-        lines.append(f"{label} — {total_stacks} slots ({total_qty} ítems)\n   _{preview}_")
+        lines.append(f"**{chest_display_name(c)}** — {total_stacks} slots ({total_qty} ítems)\n   _{preview}_")
 
     embed = discord.Embed(
         title=f"🧰 Cofres de la base — {filename} ({len(non_empty)} con ítems / {len(chests)} en base)",
@@ -1597,12 +1633,12 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
         color=0xE67E22,
     )
     embed.set_footer(text=f"Filtro sin spoilers: {filter_desc} · /base para cambiar")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, files=files)
 
 
-@bot.tree.command(name="buscar-item", description="Busca un ítem solo en los cofres de la base (sin spoilers)")
+@bot.tree.command(name="buscar-item", description="Busca un ítem (español, inglés o ID) en los cofres de la base")
 @app_commands.describe(
-    item="Nombre en español (ej: hermes, lingote, oro) o ID numérico",
+    item="Nombre en español, inglés (ej: acorn, hermes, oro) o ID numérico",
     mundo="Nombre del mundo (por defecto: el actual)",
 )
 async def cmd_buscar_item(
@@ -1624,17 +1660,20 @@ async def cmd_buscar_item(
         )
         return
 
-    q = item.strip().lower()
-    is_num = q.isdigit()
-    target_id = int(q) if is_num else -1
+    matched_ids = search_item_ids(item, ITEM_NAMES)
+    if not matched_ids:
+        await interaction.followup.send(
+            f"🔍 No reconocí **`{item}`** en el índice de 6,184 ítems.\n"
+            "*(Puedes buscar por nombre en inglés, español o ID numérico.)*"
+        )
+        return
 
     hits: list[tuple[str, int, int]] = []  # (chest_label, item_id, qty)
     for c in chests:
         c_label = chest_display_name(c)
         for it in c.get("items") or []:
             iid = int(it["id"])
-            name_es = ITEM_NAMES.get(iid, "")
-            if (is_num and iid == target_id) or (not is_num and name_es and q in name_es.lower()):
+            if iid in matched_ids:
                 hits.append((c_label, iid, int(it["stack"])))
 
     if not hits:
@@ -1654,6 +1693,9 @@ async def cmd_buscar_item(
         description="\n".join(lines),
         color=0x3498DB,
     )
+    thumb_url = get_item_sprite_url(hits[0][1])
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
     embed.set_footer(text=f"Solo base ({filter_desc}) · /base para cambiar")
     await interaction.followup.send(embed=embed)
 
