@@ -204,13 +204,15 @@ jobs:
             RE_NPC_ARRIVED="^([A-Za-z0-9' -]{1,40}) has arrived!$"
             stdbuf -oL "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" 2>&1 | while IFS= read -r line; do
               echo "$line"
+              clean_line="${line%$'\r'}"
+              clean_line="$(printf '%s' "$clean_line" | sed -E 's/^(:[[:space:]]*)+//')"
               if [ -f "$PLAYING_FILE" ]; then
-                if [[ "$line" == *"No players connected"* ]]; then
+                if [[ "$clean_line" == *"No players connected"* ]]; then
                   rm -f "$PLAYING_FILE"
                   PLAYING_LIST=""
                   send_event '{"event":"players_sync","players":[]}'
                   continue
-                elif [[ "$line" =~ $RE_PLAYER ]]; then
+                elif [[ "$clean_line" =~ $RE_PLAYER ]]; then
                   pn="${BASH_REMATCH[1]}"
                   pn="${pn#"${pn%%[![:space:]]*}"}"
                   pn="${pn%"${pn##*[![:space:]]}"}"
@@ -218,7 +220,7 @@ jobs:
                     PLAYING_LIST+="${pn}"$'\n'
                   fi
                   continue
-                elif [[ "$line" =~ $RE_PLAYING_END ]]; then
+                elif [[ "$clean_line" =~ $RE_PLAYING_END ]]; then
                   rm -f "$PLAYING_FILE"
                   payload=$(printf '%s' "$PLAYING_LIST" | jq -Rsc 'split("\n") | map(select(length > 0)) | {event:"players_sync", players:.}')
                   PLAYING_LIST=""
@@ -226,73 +228,73 @@ jobs:
                   continue
                 fi
               fi
-              if [[ "$line" == *"Server started"* ]]; then
+              if [[ "$clean_line" == *"Server started"* ]]; then
                 payload=$(jq -nc --arg wn "$WORLD_NAME" --arg ws "$WORLD_SIZE" --arg df "$DIFFICULTY" --arg mp "$MAX_PLAYERS" \
                   '{event:"server_started",world_name:$wn,world_size:$ws,difficulty:$df,max_players:($mp|tonumber)}')
                 send_event "$payload"
-              elif [[ "$line" =~ ^(.+)\ has\ joined\.$ ]]; then
+              elif [[ "$clean_line" =~ ^(.+)\ has\ joined\.$ ]]; then
                 p="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg p "$p" '{event:"player_join",player:$p}')
                 send_event "$payload"
-              elif [[ "$line" =~ ^(.+)\ has\ left\.$ ]]; then
+              elif [[ "$clean_line" =~ ^(.+)\ has\ left\.$ ]]; then
                 p="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg p "$p" '{event:"player_leave",player:$p}')
                 send_event "$payload"
-              elif [[ "$line" =~ ^(.+)\ has\ awoken!$ ]]; then
+              elif [[ "$clean_line" =~ ^(.+)\ has\ awoken!$ ]]; then
                 boss="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg b "$boss" '{event:"boss_awoken",boss:$b}')
                 send_event "$payload"
-              elif [[ "$line" =~ ^(.+)\ has\ been\ defeated!$ ]]; then
+              elif [[ "$clean_line" =~ ^(.+)\ has\ been\ defeated!$ ]]; then
                 boss="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg b "$boss" '{event:"boss_defeated",boss:$b}')
                 send_event "$payload"
-              elif [[ "$line" == *"The ancient spirits of light and dark have been released."* ]]; then
+              elif [[ "$clean_line" == *"The ancient spirits of light and dark have been released."* ]]; then
                 send_event '{"event":"world_event","emoji":"🔥","label":"¡Los espíritus de la luz y la oscuridad han sido liberados! (HARDMODE ACTIVADO)"}'
-              elif [[ "$line" == *"A meteorite has landed!"* ]]; then
+              elif [[ "$clean_line" == *"A meteorite has landed!"* ]]; then
                 send_event '{"event":"world_event","emoji":"☄️","label":"¡Un meteorito ha caído!"}'
-              elif [[ "$line" == *"Traveling Merchant has arrived!"* ]]; then
+              elif [[ "$clean_line" == *"Traveling Merchant has arrived!"* ]]; then
                 send_event '{"event":"npc_arrived","npc":"Traveling Merchant"}'
-              elif [[ "$line" =~ $RE_NPC_ARRIVED ]]; then
+              elif [[ "$clean_line" =~ $RE_NPC_ARRIVED ]]; then
                 npc="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg n "$npc" '{event:"npc_arrived",npc:$n}')
                 send_event "$payload"
-              elif [[ "$line" == *"Traveling Merchant has departed!"* ]]; then
+              elif [[ "$clean_line" == *"Traveling Merchant has departed!"* ]]; then
                 send_event '{"event":"world_event","emoji":"👋","label":"El Mercader Ambulante se ha ido."}'
-              elif [[ "$line" == *"You feel an evil presence watching you..."* ]]; then
+              elif [[ "$clean_line" == *"You feel an evil presence watching you..."* ]]; then
                 send_event '{"event":"world_event","emoji":"👁️","label":"Aviso nocturno: Sientes una presencia maligna... (Ojo de Cthulhu)"}'
-              elif [[ "$line" == *"This is going to be a terrible night..."* ]]; then
+              elif [[ "$clean_line" == *"This is going to be a terrible night..."* ]]; then
                 send_event '{"event":"world_event","emoji":"👀","label":"Aviso nocturno: Esta va a ser una noche terrible... (Los Gemelos)"}'
-              elif [[ "$line" == *"You feel vibrations from deep below..."* ]]; then
+              elif [[ "$clean_line" == *"You feel vibrations from deep below..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🐛","label":"Aviso nocturno: Vibraciones desde lo profundo... (El Destructor)"}'
-              elif [[ "$line" == *"The air is getting colder around you..."* ]]; then
+              elif [[ "$clean_line" == *"The air is getting colder around you..."* ]]; then
                 send_event '{"event":"world_event","emoji":"💀","label":"Aviso nocturno: El aire se vuelve más frío... (Skeletron Prime)"}'
-              elif [[ "$line" == *"The jungle grows restless..."* ]]; then
+              elif [[ "$clean_line" == *"The jungle grows restless..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🌿","label":"¡La jungla se agita! (Plantera disponible)"}'
-              elif [[ "$line" == *"Screams are echoing from the dungeon..."* ]]; then
+              elif [[ "$clean_line" == *"Screams are echoing from the dungeon..."* ]]; then
                 send_event '{"event":"world_event","emoji":"👻","label":"Se escuchan gritos en la mazmorra..."}'
-              elif [[ "$line" == *"The Blood Moon is rising..."* ]]; then
+              elif [[ "$clean_line" == *"The Blood Moon is rising..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🩸","label":"¡Está saliendo una Luna de Sangre!"}'
-              elif [[ "$line" == *"A solar eclipse is happening!"* ]]; then
+              elif [[ "$clean_line" == *"A solar eclipse is happening!"* ]]; then
                 send_event '{"event":"world_event","emoji":"☀️","label":"¡Está ocurriendo un Eclipse Solar!"}'
-              elif [[ "$line" == *"A goblin army is approaching"* ]]; then
+              elif [[ "$clean_line" == *"A goblin army is approaching"* ]]; then
                 send_event '{"event":"world_event","emoji":"⚔️","label":"¡Un Ejército de Duendes se aproxima!"}'
-              elif [[ "$line" == *"The Frost Legion is approaching"* ]]; then
+              elif [[ "$clean_line" == *"The Frost Legion is approaching"* ]]; then
                 send_event '{"event":"world_event","emoji":"❄️","label":"¡La Legión de Escarcha se aproxima!"}'
-              elif [[ "$line" == *"Pirates are approaching"* ]]; then
+              elif [[ "$clean_line" == *"Pirates are approaching"* ]]; then
                 send_event '{"event":"world_event","emoji":"🏴‍☠️","label":"¡Los Piratas están atacando!"}'
-              elif [[ "$line" == *"Martians are invading!"* ]]; then
+              elif [[ "$clean_line" == *"Martians are invading!"* ]]; then
                 send_event '{"event":"world_event","emoji":"🛸","label":"¡Los Marcianos están invadiendo!"}'
-              elif [[ "$line" == *"The Pumpkin Moon is rising..."* ]]; then
+              elif [[ "$clean_line" == *"The Pumpkin Moon is rising..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🎃","label":"¡Está saliendo la Luna Calabaza!"}'
-              elif [[ "$line" == *"The Frost Moon is rising..."* ]]; then
+              elif [[ "$clean_line" == *"The Frost Moon is rising..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🎄","label":"¡Está saliendo la Luna Helada!"}'
-              elif [[ "$line" == *"Slime is falling from the sky!"* ]]; then
+              elif [[ "$clean_line" == *"Slime is falling from the sky!"* ]]; then
                 send_event '{"event":"world_event","emoji":"🟢","label":"¡Lluvia de Slimes!"}'
-              elif [[ "$line" == *"The Old One's Army is approaching!"* ]]; then
+              elif [[ "$clean_line" == *"The Old One's Army is approaching!"* ]]; then
                 send_event '{"event":"world_event","emoji":"🛡️","label":"¡El Ejército del Antiguo se acerca!"}'
-              elif [[ "$line" =~ ^([A-Za-z0-9_][A-Za-z0-9_\ -]{0,20})\ (was\ slain|was\ eviscerated|was\ murdered|was\ killed|was\ smashed|was\ torn|was\ ripped|was\ eaten|was\ crushed|was\ blown|was\ burned|was\ frozen|was\ shredded|fell\ to|drowned|suffocated|didn\'t\ bounce|tried\ to\ swim|couldn\'t\ handle|got\ rekt|became\ a\ statistic) ]]; then
+              elif [[ "$clean_line" =~ ^([A-Za-z0-9_][A-Za-z0-9_\ -]{0,20})\ (was\ slain|was\ eviscerated|was\ murdered|was\ killed|was\ smashed|was\ torn|was\ ripped|was\ eaten|was\ crushed|was\ blown|was\ burned|was\ frozen|was\ shredded|fell\ to|drowned|suffocated|didn\'t\ bounce|tried\ to\ swim|couldn\'t\ handle|got\ rekt|became\ a\ statistic) ]]; then
                 p="${BASH_REMATCH[1]}"
-                payload=$(jq -nc --arg p "$p" --arg m "$line" '{event:"player_death",player:$p,message:$m}')
+                payload=$(jq -nc --arg p "$p" --arg m "$clean_line" '{event:"player_death",player:$p,message:$m}')
                 send_event "$payload"
               fi
             done

@@ -502,6 +502,8 @@ class ServerState:
         return None
 
     def build_status_embed(self) -> discord.Embed:
+        now_utc = datetime.now(timezone.utc)
+        now_ts = int(now_utc.timestamp())
         defeated, next_b = self.next_boss_info()
         boss_progress = f"{defeated}/{len(BOSS_ORDER)}"
         next_txt = f"➡️ **{next_b}** ({boss_progress})" if next_b else f"🏆 **¡Todos derrotados!** ({boss_progress})"
@@ -537,13 +539,15 @@ class ServerState:
             if self.active_event:
                 embed.add_field(name="🌙 Evento / alerta", value=self.active_event, inline=True)
             if self.session_started_at:
+                elapsed_txt = format_duration((now_utc - self.session_started_at).total_seconds())
                 started_ts = int(self.session_started_at.timestamp())
                 embed.add_field(
                     name="Encendido",
-                    value=f"<t:{started_ts}:R> *(desde <t:{started_ts}:t>)*",
+                    value=f"⏱️ **{elapsed_txt}** *(desde <t:{started_ts}:t>)*",
                     inline=True,
                 )
             embed.add_field(name="Muertes hoy", value=str(self.session_deaths), inline=True)
+            embed.add_field(name="Actualizado", value=f"<t:{now_ts}:T>", inline=True)
             if self.shutdown_eta:
                 embed.add_field(name="Cierre programado", value=self.shutdown_eta, inline=False)
         else:
@@ -557,10 +561,11 @@ class ServerState:
                 ),
                 color=0xED4245,
             )
+            embed.add_field(name="Actualizado", value=f"<t:{now_ts}:T>", inline=True)
         embed.set_footer(
             text=f"Panel en vivo (actualiza cada 1 min) · Auto-apagado si está vacío {IDLE_SHUTDOWN_MINUTES} min"
         )
-        embed.timestamp = datetime.now(timezone.utc)
+        embed.timestamp = now_utc
         return embed
 
 
@@ -613,9 +618,19 @@ class ControlPanelView(discord.ui.View):
 
     @discord.ui.button(label="Refrescar", style=discord.ButtonStyle.secondary, emoji="🔄", custom_id="panel:status", row=0)
     async def btn_status(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer(ephemeral=True)
-        await bot.refresh_panel()
-        await interaction.followup.send(embed=state.build_status_embed(), ephemeral=True)
+        if interaction.message is not None:
+            changed_ref = (
+                state.panel_channel_id != interaction.channel_id
+                or state.panel_message_id != interaction.message.id
+            )
+            state.panel_channel_id = interaction.channel_id
+            state.panel_message_id = interaction.message.id
+            if changed_ref:
+                state.stats_dirty = True
+                asyncio.create_task(bot.save_stats_to_github())
+        await interaction.response.edit_message(
+            embed=state.build_status_embed(), view=ControlPanelView()
+        )
 
     @discord.ui.button(label="Cofres", style=discord.ButtonStyle.secondary, emoji="📦", custom_id="panel:chests", row=1)
     async def btn_chests(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -656,7 +671,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v8).")
+        log.info("Slash commands sincronizados (v8.1).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -871,7 +886,7 @@ class TerrariaBot(discord.Client):
             state.stats_dirty = True
             log.info("El mensaje de panel anterior fue borrado; referencia limpiada.")
         except Exception as exc:
-            log.debug("No se pudo actualizar el panel: %s", exc)
+            log.warning("No se pudo actualizar el panel: %s", exc)
 
     async def cleanup_old_panel(
         self,
@@ -1598,6 +1613,10 @@ class TerrariaBot(discord.Client):
         auth = request.headers.get("Authorization", "")
         return auth == f"Bearer {BOT_AUTH_SECRET}"
 
+    @staticmethod
+    def _clean_console_token(val: object) -> str:
+        return re.sub(r"^(?::\s*)+", "", str(val or "").replace("\r", "")).strip()
+
     async def handle_health(self, request: web.Request) -> web.Response:
         return web.json_response(
             {
@@ -1606,7 +1625,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v8",
+                "version": "v8.1",
             }
         )
 
@@ -1700,7 +1719,7 @@ class TerrariaBot(discord.Client):
             asyncio.create_task(self.capture_timelapse_frame(state.world_name, delay_secs=15))
 
         elif event == "player_join":
-            player = str(data.get("player", "Jugador")).strip()
+            player = self._clean_console_token(data.get("player", "Jugador")) or "Jugador"
             now = datetime.now(timezone.utc)
             state.players_synced = True
             state.players.add(player)
@@ -1721,7 +1740,7 @@ class TerrariaBot(discord.Client):
             await self.sync_auto_roles(announce=False)
 
         elif event == "player_leave":
-            player = str(data.get("player", "Jugador")).strip()
+            player = self._clean_console_token(data.get("player", "Jugador")) or "Jugador"
             state.players_synced = True
             state.flush_player_time(player)
             state.players.discard(player)
@@ -1736,8 +1755,8 @@ class TerrariaBot(discord.Client):
             await self.sync_auto_roles(announce=True)
 
         elif event == "player_death":
-            player = str(data.get("player", "Jugador")).strip()
-            raw_msg = str(data.get("message", f"{player} murió")).strip()
+            player = self._clean_console_token(data.get("player", "Jugador")) or "Jugador"
+            raw_msg = self._clean_console_token(data.get("message", f"{player} murió"))
             es_msg = translate_death_message(player, raw_msg)
             state.update_streak_for_player(player, reset=True)
             state.deaths[player] = state.deaths.get(player, 0) + 1
@@ -1764,7 +1783,7 @@ class TerrariaBot(discord.Client):
             await self.sync_auto_roles(announce=True)
 
         elif event == "boss_awoken":
-            boss = str(data.get("boss", "Jefe")).strip()
+            boss = self._clean_console_token(data.get("boss", "Jefe")) or "Jefe"
             boss_es = translate_boss_name(boss)
             state.active_boss = boss_es
             state.active_boss_started_at = now
@@ -1776,7 +1795,7 @@ class TerrariaBot(discord.Client):
             await self.refresh_panel()
 
         elif event == "boss_defeated":
-            boss = str(data.get("boss", "Jefe")).strip()
+            boss = self._clean_console_token(data.get("boss", "Jefe")) or "Jefe"
             boss_es = translate_boss_name(boss)
             fight_txt = ""
             if state.active_boss_started_at is not None:
@@ -1826,7 +1845,7 @@ class TerrariaBot(discord.Client):
             await self.refresh_panel()
 
         elif event == "npc_arrived":
-            npc_raw = str(data.get("npc", "")).strip()
+            npc_raw = self._clean_console_token(data.get("npc", ""))
             if npc_raw:
                 es_name, sprite_file = get_npc_display_and_file(npc_raw)
                 sprite_url: Optional[str] = None
@@ -1862,7 +1881,8 @@ class TerrariaBot(discord.Client):
         elif event == "players_sync":
             raw_list = data.get("players", [])
             if isinstance(raw_list, list):
-                new_players = {str(p).strip() for p in raw_list if str(p).strip()}
+                new_players = {self._clean_console_token(p) for p in raw_list}
+                new_players.discard("")
                 changed = (new_players != state.players) or (not state.online) or (not state.players_synced)
                 state.online = True
                 state.players_synced = True
