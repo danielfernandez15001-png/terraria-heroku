@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
@@ -12,6 +13,14 @@ import aiohttp
 from aiohttp import web
 import discord
 from discord import app_commands
+
+from wld_parser import (
+    BOSS_ORDER,
+    WorldInfo,
+    parse_wld_header,
+    render_world_map_png,
+    validate_wld_bytes,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,6 +45,40 @@ PORT = int(os.environ.get("PORT", "8080"))
 
 STATS_PATH = "stats.json"
 
+BOSS_NAME_TO_KEY: dict[str, str] = {
+    "king slime": "king_slime",
+    "eye of cthulhu": "eye_of_cthulhu",
+    "eater of worlds": "evil_boss",
+    "brain of cthulhu": "evil_boss",
+    "queen bee": "queen_bee",
+    "skeletron": "skeletron",
+    "deerclops": "deerclops",
+    "wall of flesh": "wall_of_flesh",
+    "queen slime": "queen_slime",
+    "the twins": "twins",
+    "twins": "twins",
+    "the destroyer": "destroyer",
+    "destroyer": "destroyer",
+    "skeletron prime": "skeletron_prime",
+    "plantera": "plantera",
+    "golem": "golem",
+    "duke fishron": "duke_fishron",
+    "empress of light": "empress_of_light",
+    "lunatic cultist": "lunatic_cultist",
+    "moon lord": "moon_lord",
+}
+
+EVENT_LABELS: dict[str, str] = {
+    "goblin_army": "Ejército de Duendes",
+    "frost_legion": "Legión de Escarcha",
+    "pirates": "Invasión Pirata",
+    "martians": "Locura Marciana",
+    "pumpkin_moon": "Luna Calabaza",
+    "frost_moon": "Luna Helada",
+    "old_ones_army": "Ejército del Antiguo",
+    "pillars": "Torres Celestiales",
+}
+
 
 def format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
@@ -56,6 +99,55 @@ def github_headers() -> dict[str, str]:
     }
 
 
+def build_world_summary_embed(info: WorldInfo, title_prefix: str = "📦 Mundo analizado") -> discord.Embed:
+    embed = discord.Embed(
+        title=f"{title_prefix}: {info.world_name}",
+        color=0x57F287 if info.hardmode else 0x3498DB,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(
+        name="Configuración",
+        value=(
+            f"**Tamaño:** {info.size_label} ({info.width}×{info.height})\n"
+            f"**Dificultad:** {info.difficulty_label}\n"
+            f"**Maldad:** {info.evil_label}\n"
+            f"**Semilla:** `{info.seed or '—'}`"
+        ),
+        inline=True,
+    )
+    hm_str = "✅ **SÍ (Hardmode activo)**" if info.hardmode else "⬜ Aún en Pre-Hardmode"
+    meteor_str = "✅ Cayó" if info.spawn_meteor else "⬜ No"
+    embed.add_field(
+        name="Estado",
+        value=(
+            f"**Hardmode:** {hm_str}\n"
+            f"**Meteorito:** {meteor_str}\n"
+            f"**Orbes/Corazones:** {info.shadow_orb_count}\n"
+            f"**Altares rotos:** {info.altar_count}"
+        ),
+        inline=True,
+    )
+    defeated = [label for key, label, _ in BOSS_ORDER if info.bosses.get(key)]
+    embed.add_field(
+        name=f"Jefes derrotados ({len(defeated)}/{len(BOSS_ORDER)})",
+        value=", ".join(defeated) if defeated else "Ninguno todavía.",
+        inline=False,
+    )
+    next_b = info.next_boss()
+    if next_b:
+        embed.add_field(name="Siguiente jefe sugerido", value=f"➡️ **{next_b}**", inline=True)
+    if info.ores:
+        embed.add_field(name="Minerales detectados", value=", ".join(info.ores), inline=True)
+    saved_npcs = [name for name, ok in info.npcs.items() if ok]
+    if saved_npcs:
+        embed.add_field(name="NPCs rescatados", value=", ".join(saved_npcs), inline=False)
+    done_events = [EVENT_LABELS[k] for k, ok in info.events.items() if ok and k in EVENT_LABELS]
+    if done_events:
+        embed.add_field(name="Eventos superados", value=", ".join(done_events), inline=False)
+    embed.set_footer(text=f"Formato .wld v{info.version} · Checklist /progreso actualizado")
+    return embed
+
+
 class ServerState:
     def __init__(self) -> None:
         self.online: bool = False
@@ -65,6 +157,7 @@ class ServerState:
         self.max_players: int = 6
         self.players: set[str] = set()
         self.player_joined_at: dict[str, datetime] = {}
+        self.player_alive_since: dict[str, datetime] = {}
         self.last_event: Optional[str] = None
         self.pending_commands: list[dict] = []
         self.shutdown_eta: Optional[str] = None
@@ -82,8 +175,19 @@ class ServerState:
 
         # Persistent stats (synced to stats.json in private backup repo)
         self.deaths: dict[str, int] = {}
+        self.last_death: dict[str, str] = {}
+        self.best_streak_seconds: dict[str, float] = {}
         self.playtime_seconds: dict[str, float] = {}
         self.bosses_defeated: dict[str, int] = {}
+        self.progress: dict = {
+            "bosses": {},
+            "events": {},
+            "npcs": {},
+            "hardmode": False,
+            "evil": "",
+            "seed": "",
+            "ores": [],
+        }
         self.stats_sha: Optional[str] = None
         self.stats_dirty: bool = False
 
@@ -101,7 +205,27 @@ class ServerState:
             str(self.world_size), str(self.world_size)
         )
 
+    def update_streak_for_player(self, player: str, reset: bool = False) -> None:
+        now = datetime.now(timezone.utc)
+        started = self.player_alive_since.get(player)
+        if started is not None:
+            elapsed = (now - started).total_seconds()
+            if elapsed > self.best_streak_seconds.get(player, 0.0):
+                self.best_streak_seconds[player] = elapsed
+                self.stats_dirty = True
+        if reset:
+            self.player_alive_since[player] = now
+        else:
+            self.player_alive_since.pop(player, None)
+
+    def current_streak(self, player: str) -> float:
+        started = self.player_alive_since.get(player)
+        if started is None:
+            return 0.0
+        return max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+
     def flush_player_time(self, player: str) -> None:
+        self.update_streak_for_player(player, reset=False)
         joined = self.player_joined_at.pop(player, None)
         if joined is not None:
             elapsed = (datetime.now(timezone.utc) - joined).total_seconds()
@@ -118,6 +242,11 @@ class ServerState:
                 self.playtime_seconds[player] = self.playtime_seconds.get(player, 0.0) + elapsed
                 self.stats_dirty = True
             self.player_joined_at[player] = now
+        for player in list(self.player_alive_since.keys()):
+            elapsed = (now - self.player_alive_since[player]).total_seconds()
+            if elapsed > self.best_streak_seconds.get(player, 0.0):
+                self.best_streak_seconds[player] = elapsed
+                self.stats_dirty = True
 
     def current_playtime(self, player: str) -> float:
         total = self.playtime_seconds.get(player, 0.0)
@@ -125,6 +254,35 @@ class ServerState:
         if joined is not None:
             total += max(0.0, (datetime.now(timezone.utc) - joined).total_seconds())
         return total
+
+    def merge_world_info(self, info: WorldInfo) -> None:
+        self.world_name = info.world_name or self.world_name
+        self.difficulty = str(info.difficulty)
+        if info.width <= 4500:
+            self.world_size = "1"
+        elif info.width <= 6600:
+            self.world_size = "2"
+        else:
+            self.world_size = "3"
+        bosses = dict(self.progress.get("bosses", {}))
+        for k, v in info.bosses.items():
+            if v:
+                bosses[k] = True
+            else:
+                bosses.setdefault(k, False)
+        self.progress = {
+            "bosses": bosses,
+            "events": info.events,
+            "npcs": info.npcs,
+            "hardmode": info.hardmode,
+            "spawn_meteor": info.spawn_meteor,
+            "shadow_orb_count": info.shadow_orb_count,
+            "altar_count": info.altar_count,
+            "evil": info.evil_label,
+            "seed": info.seed,
+            "ores": info.ores,
+        }
+        self.stats_dirty = True
 
     def build_status_embed(self) -> discord.Embed:
         if self.online:
@@ -235,7 +393,7 @@ class TerrariaBot(discord.Client):
         self.add_view(ControlPanelView())
         await self.load_stats_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados.")
+        log.info("Slash commands sincronizados (v3).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -256,7 +414,6 @@ class TerrariaBot(discord.Client):
         while not self.is_closed():
             try:
                 ticks += 1
-                # Auto-shutdown when empty for IDLE_SHUTDOWN_MINUTES
                 if state.online and len(state.players) == 0:
                     if state.empty_since is None:
                         state.empty_since = datetime.now(timezone.utc)
@@ -273,14 +430,12 @@ class TerrariaBot(discord.Client):
                 else:
                     state.empty_since = None
 
-                # Flush & persist stats every 5 minutes
                 if ticks % 10 == 0:
                     if state.online and state.player_joined_at:
                         state.flush_all_playtimes()
                     if state.stats_dirty:
                         await self.save_stats_to_github()
 
-                # Refresh panel uptime every 2 minutes when online
                 if ticks % 4 == 0 and state.online and state.panel_message_id:
                     await self.refresh_panel()
             except Exception as exc:
@@ -337,7 +492,7 @@ class TerrariaBot(discord.Client):
             )
             await channel.send(embed=embed)
 
-    # --- GitHub Persistence Helpers (stats.json + .wld backups/uploads) ---
+    # --- GitHub Persistence Helpers ---
     async def load_stats_from_github(self) -> None:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
             return
@@ -350,13 +505,19 @@ class TerrariaBot(discord.Client):
                     raw = base64.b64decode(data["content"]).decode("utf-8")
                     parsed = json.loads(raw)
                     state.deaths = {k: int(v) for k, v in parsed.get("deaths", {}).items()}
+                    state.last_death = {k: str(v) for k, v in parsed.get("last_death", {}).items()}
+                    state.best_streak_seconds = {
+                        k: float(v) for k, v in parsed.get("best_streak_seconds", {}).items()
+                    }
                     state.playtime_seconds = {
                         k: float(v) for k, v in parsed.get("playtime_seconds", {}).items()
                     }
                     state.bosses_defeated = {
                         k: int(v) for k, v in parsed.get("bosses_defeated", {}).items()
                     }
-                    log.info("Estadísticas cargadas desde %s/%s.", BACKUP_REPO, STATS_PATH)
+                    if isinstance(parsed.get("progress"), dict):
+                        state.progress.update(parsed["progress"])
+                    log.info("Estadísticas y progreso cargados desde %s/%s.", BACKUP_REPO, STATS_PATH)
         except Exception as exc:
             log.warning("No se pudieron cargar stats desde GitHub: %s", exc)
 
@@ -365,13 +526,18 @@ class TerrariaBot(discord.Client):
             return
         payload_data = {
             "deaths": state.deaths,
+            "last_death": state.last_death,
+            "best_streak_seconds": {k: round(v, 1) for k, v in state.best_streak_seconds.items()},
             "playtime_seconds": {k: round(v, 1) for k, v in state.playtime_seconds.items()},
             "bosses_defeated": state.bosses_defeated,
+            "progress": state.progress,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        encoded = base64.b64encode(json.dumps(payload_data, indent=2, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(
+            json.dumps(payload_data, indent=2, ensure_ascii=False).encode("utf-8")
+        ).decode("ascii")
         url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{STATS_PATH}"
-        body: dict = {"message": "Update Terraria stats", "content": encoded, "branch": "main"}
+        body: dict = {"message": "Update Terraria stats & progress", "content": encoded, "branch": "main"}
         if state.stats_sha:
             body["sha"] = state.stats_sha
         try:
@@ -384,6 +550,22 @@ class TerrariaBot(discord.Client):
                     await self.load_stats_from_github()
         except Exception as exc:
             log.warning("No se pudieron guardar stats en GitHub: %s", exc)
+
+    async def download_world_bytes(self, filename: str) -> tuple[Optional[bytes], str]:
+        if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
+            return None, "Falta `GITHUB_TOKEN` o `GITHUB_BACKUP_REPO`."
+        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(filename)}"
+        async with self.http_session.get(url, headers=github_headers()) as resp:
+            if resp.status != 200:
+                return None, f"No encontré `{filename}` en `{BACKUP_REPO}`."
+            info = await resp.json()
+            dl_url = info.get("download_url")
+            if not dl_url:
+                return None, "No se pudo obtener enlace de descarga."
+            async with self.http_session.get(dl_url) as rfile:
+                if rfile.status != 200:
+                    return None, f"Error descargando `{filename}` ({rfile.status})."
+                return await rfile.read(), "OK"
 
     async def get_world_file_sha(self, filename: str) -> Optional[str]:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
@@ -398,27 +580,26 @@ class TerrariaBot(discord.Client):
     async def upload_world_bytes(self, filename: str, content_bytes: bytes, message: str) -> tuple[bool, str]:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
             return False, "Falta `GITHUB_TOKEN` o `GITHUB_BACKUP_REPO`."
+
+        # Anti-corruption shield before overwriting
+        ok_wld, reason = validate_wld_bytes(content_bytes)
+        if not ok_wld:
+            return False, f"Escudo anti-corrupción rechazó el archivo: {reason}"
+
         url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(filename)}"
         sha = await self.get_world_file_sha(filename)
 
-        # Safety backup of previous world before overwriting
         if sha:
-            async with self.http_session.get(url, headers=github_headers()) as resp:
-                if resp.status == 200:
-                    prev = await resp.json()
-                    dl_url = prev.get("download_url")
-                    if dl_url:
-                        async with self.http_session.get(dl_url) as rprev:
-                            if rprev.status == 200:
-                                prev_bytes = await rprev.read()
-                                backup_name = f"previous_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{filename}"
-                                b_url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(backup_name)}"
-                                b_body = {
-                                    "message": f"Safety backup before replacing {filename}",
-                                    "content": base64.b64encode(prev_bytes).decode("ascii"),
-                                    "branch": "main",
-                                }
-                                await self.http_session.put(b_url, headers=github_headers(), json=b_body)
+            prev_bytes, _ = await self.download_world_bytes(filename)
+            if prev_bytes:
+                backup_name = f"previous_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{filename}"
+                b_url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(backup_name)}"
+                b_body = {
+                    "message": f"Safety backup before replacing {filename}",
+                    "content": base64.b64encode(prev_bytes).decode("ascii"),
+                    "branch": "main",
+                }
+                await self.http_session.put(b_url, headers=github_headers(), json=b_body)
 
         body: dict = {
             "message": message,
@@ -429,7 +610,7 @@ class TerrariaBot(discord.Client):
             body["sha"] = sha
         async with self.http_session.put(url, headers=github_headers(), json=body) as resp:
             if resp.status in (200, 201):
-                return True, f"Mundo **`{filename}`** guardado en `{BACKUP_REPO}`."
+                return True, f"Mundo **`{filename}`** guardado en `{BACKUP_REPO}` ({reason})."
             err = await resp.text()
             return False, f"Error de GitHub ({resp.status}): {err[:250]}"
 
@@ -482,6 +663,7 @@ class TerrariaBot(discord.Client):
                 "online": state.online,
                 "players": len(state.players),
                 "address": SERVER_ADDRESS,
+                "version": "v3",
             }
         )
 
@@ -500,6 +682,7 @@ class TerrariaBot(discord.Client):
             state.online = True
             state.players.clear()
             state.player_joined_at.clear()
+            state.player_alive_since.clear()
             state.shutdown_eta = None
             state.idle_shutdown_triggered = False
             state.empty_since = datetime.now(timezone.utc)
@@ -537,6 +720,7 @@ class TerrariaBot(discord.Client):
             state.online = False
             state.players.clear()
             state.player_joined_at.clear()
+            state.player_alive_since.clear()
             state.shutdown_eta = None
             state.empty_since = None
             state.idle_shutdown_triggered = False
@@ -561,9 +745,11 @@ class TerrariaBot(discord.Client):
 
         elif event == "player_join":
             player = str(data.get("player", "Jugador")).strip()
+            now = datetime.now(timezone.utc)
             state.players.add(player)
             state.session_players.add(player)
-            state.player_joined_at[player] = datetime.now(timezone.utc)
+            state.player_joined_at[player] = now
+            state.player_alive_since[player] = now
             state.empty_since = None
             state.idle_shutdown_triggered = False
             await self.send_notice(
@@ -589,7 +775,9 @@ class TerrariaBot(discord.Client):
         elif event == "player_death":
             player = str(data.get("player", "Jugador")).strip()
             raw_msg = str(data.get("message", f"{player} murió")).strip()
+            state.update_streak_for_player(player, reset=True)
             state.deaths[player] = state.deaths.get(player, 0) + 1
+            state.last_death[player] = raw_msg[:120]
             state.session_deaths += 1
             state.stats_dirty = True
             await self.send_notice(
@@ -598,10 +786,22 @@ class TerrariaBot(discord.Client):
             )
             await self.refresh_panel()
 
+        elif event == "boss_awoken":
+            boss = str(data.get("boss", "Jefe")).strip()
+            await self.send_notice(
+                f"👁️ **¡{boss} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`.",
+                color=0xE74C3C,
+            )
+
         elif event == "boss_defeated":
             boss = str(data.get("boss", "Jefe")).strip()
             state.bosses_defeated[boss] = state.bosses_defeated.get(boss, 0) + 1
             state.session_bosses.append(boss)
+            boss_key = BOSS_NAME_TO_KEY.get(boss.lower())
+            if boss_key:
+                state.progress.setdefault("bosses", {})[boss_key] = True
+                if boss_key == "wall_of_flesh":
+                    state.progress["hardmode"] = True
             state.stats_dirty = True
             await self.send_notice(
                 f"🏆 **¡{boss} ha sido derrotado!** *(Veces: {state.bosses_defeated[boss]})*",
@@ -613,6 +813,12 @@ class TerrariaBot(discord.Client):
             emoji = str(data.get("emoji", "⚡")).strip()
             if label not in state.session_events:
                 state.session_events.append(label)
+            if "hardmode" in label.lower() or "espíritus" in label.lower():
+                state.progress["hardmode"] = True
+                state.stats_dirty = True
+            if "meteorito" in label.lower():
+                state.progress["spawn_meteor"] = True
+                state.stats_dirty = True
             await self.send_notice(f"{emoji} **{label}**", color=0xE67E22)
 
         elif event == "warning":
@@ -761,6 +967,19 @@ async def cmd_apagar(
     await bot.refresh_panel()
 
 
+@bot.tree.command(name="reiniciar", description="Guarda, respalda y reinicia el servidor en caliente sin perder progreso")
+async def cmd_reiniciar(interaction: discord.Interaction) -> None:
+    if not state.online:
+        await interaction.response.send_message("ℹ️ El servidor está apagado. Usa **`/prender`**.", ephemeral=True)
+        return
+    state.pending_commands.append({"type": "restart"})
+    state.shutdown_eta = "Reiniciando en caliente..."
+    msg = f"🔄 **Reinicio en caliente** pedido por **{interaction.user.display_name}**. Guardando y volviendo a levantar en ~1 min..."
+    await interaction.response.send_message(msg)
+    await bot.send_notice(msg, color=0x3498DB)
+    await bot.refresh_panel()
+
+
 @bot.tree.command(name="guardar", description="Fuerza guardado + respaldo inmediato del mundo en GitHub")
 async def cmd_guardar(interaction: discord.Interaction) -> None:
     if not state.online:
@@ -783,15 +1002,71 @@ async def cmd_decir(interaction: discord.Interaction, mensaje: str) -> None:
     await interaction.response.send_message(f"💬 Enviado al juego: **{clean}**")
 
 
-@bot.tree.command(name="ranking", description="Ranking de muertes y jefes derrotados en Modo Maestro")
+@bot.tree.command(name="progreso", description="Checklist de jefes, Hardmode y eventos del mundo")
+async def cmd_progreso(interaction: discord.Interaction) -> None:
+    bosses = state.progress.get("bosses", {})
+    pre_lines = []
+    hm_lines = []
+    next_boss: Optional[str] = None
+    defeated = 0
+    for key, label, stage in BOSS_ORDER:
+        done = bool(bosses.get(key))
+        if done:
+            defeated += 1
+        elif next_boss is None:
+            next_boss = label
+        line = f"{'✅' if done else '⬜'} {label}"
+        if stage == "pre":
+            pre_lines.append(line)
+        else:
+            hm_lines.append(line)
+
+    hm_flag = "✅ **Activo**" if state.progress.get("hardmode") else "⬜ Aún no"
+    evil = state.progress.get("evil") or "—"
+    embed = discord.Embed(
+        title=f"📜 Progreso de {state.world_name} ({defeated}/{len(BOSS_ORDER)} jefes)",
+        description=(
+            f"**Hardmode:** {hm_flag} · **Maldad:** {evil}\n"
+            f"**Siguiente jefe:** {f'➡️ **{next_boss}**' if next_boss else '🏆 **¡Todo completado!**'}"
+        ),
+        color=0xF1C40F if next_boss is None else 0x3498DB,
+    )
+    embed.add_field(name="Pre-Hardmode", value="\n".join(pre_lines), inline=True)
+    embed.add_field(name="Hardmode", value="\n".join(hm_lines), inline=True)
+
+    events = state.progress.get("events", {})
+    if events:
+        elines = [f"{'✅' if events.get(k) else '⬜'} {lbl}" for k, lbl in EVENT_LABELS.items()]
+        embed.add_field(name="Eventos", value=" · ".join(elines), inline=False)
+
+    npcs = state.progress.get("npcs", {})
+    saved_npcs = [n for n, ok in npcs.items() if ok]
+    if saved_npcs:
+        embed.add_field(name="NPCs rescatados", value=", ".join(saved_npcs), inline=False)
+
+    embed.set_footer(text="Se actualiza solo al derrotar jefes o con /subir-mundo y /analizar-mundo")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="ranking", description="Ranking de muertes, rachas sin morir y última muerte")
 async def cmd_ranking(interaction: discord.Interaction) -> None:
-    embed = discord.Embed(title="💀 Ranking de Muertes & Jefes", color=0x992D22)
-    if state.deaths:
-        top = sorted(state.deaths.items(), key=lambda x: x[1], reverse=True)[:10]
-        lines = [f"**{i}.** {name} — **{count}** muertes" for i, (name, count) in enumerate(top, 1)]
-        embed.add_field(name="Más muertes", value="\n".join(lines), inline=False)
+    embed = discord.Embed(title="💀 Ranking de Muertes & Supervivencia", color=0x992D22)
+    all_names = set(state.deaths.keys()) | set(state.best_streak_seconds.keys()) | set(state.player_alive_since.keys())
+    if all_names:
+        top = sorted(all_names, key=lambda n: state.deaths.get(n, 0), reverse=True)[:10]
+        lines = []
+        for i, name in enumerate(top, 1):
+            d_cnt = state.deaths.get(name, 0)
+            best = max(state.best_streak_seconds.get(name, 0.0), state.current_streak(name))
+            streak_txt = format_duration(best) if best > 0 else "—"
+            last_d = state.last_death.get(name)
+            entry = f"**{i}.** {name} — **{d_cnt}** muertes · 🏅 Mejor racha: **{streak_txt}**"
+            if last_d:
+                entry += f"\n   _Última: {last_d}_"
+            lines.append(entry)
+        embed.add_field(name="Jugadores", value="\n".join(lines), inline=False)
     else:
-        embed.add_field(name="Más muertes", value="Todavía no hay muertes registradas.", inline=False)
+        embed.add_field(name="Jugadores", value="Todavía no hay muertes registradas.", inline=False)
 
     if state.bosses_defeated:
         blines = [
@@ -799,8 +1074,6 @@ async def cmd_ranking(interaction: discord.Interaction) -> None:
             for name, count in sorted(state.bosses_defeated.items(), key=lambda x: x[1], reverse=True)[:10]
         ]
         embed.add_field(name="Jefes derrotados", value="\n".join(blines), inline=False)
-    else:
-        embed.add_field(name="Jefes derrotados", value="Todavía ninguno.", inline=False)
     await interaction.response.send_message(embed=embed)
 
 
@@ -825,6 +1098,47 @@ async def cmd_horas(interaction: discord.Interaction) -> None:
         color=0x3498DB,
     )
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="mapa", description="Genera y envía una imagen PNG del mapa actual del mundo")
+@app_commands.describe(mundo="Nombre del mundo (por defecto: Maestro)")
+async def cmd_mapa(interaction: discord.Interaction, mundo: str = "Maestro") -> None:
+    await interaction.response.defer(thinking=True)
+    filename = mundo if mundo.endswith(".wld") else f"{mundo}.wld"
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}")
+        return
+    png_bytes = await asyncio.to_thread(render_world_map_png, data, 840)
+    if not png_bytes:
+        await interaction.followup.send(
+            f"⚠️ Descargué `{filename}`, pero no pude decodificar los tiles para dibujar el PNG "
+            "(el encabezado del mundo sí es legible con `/analizar-mundo`)."
+        )
+        return
+    await interaction.followup.send(
+        content=f"🗺️ Mapa actual de **`{filename}`**:",
+        file=discord.File(io.BytesIO(png_bytes), filename=f"{filename}.png"),
+    )
+
+
+@bot.tree.command(name="analizar-mundo", description="Lee el archivo .wld guardado y actualiza todo /progreso")
+@app_commands.describe(mundo="Nombre del mundo (por defecto: Maestro)")
+async def cmd_analizar_mundo(interaction: discord.Interaction, mundo: str = "Maestro") -> None:
+    await interaction.response.defer(thinking=True)
+    filename = mundo if mundo.endswith(".wld") else f"{mundo}.wld"
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}")
+        return
+    try:
+        info = await asyncio.to_thread(parse_wld_header, data)
+    except Exception as exc:
+        await interaction.followup.send(f"❌ Error analizando `{filename}`: {exc}")
+        return
+    state.merge_world_info(info)
+    await bot.save_stats_to_github()
+    await interaction.followup.send(embed=build_world_summary_embed(info, "🔍 Mundo analizado"))
 
 
 @bot.tree.command(name="backups", description="Muestra los últimos puntos de guardado del mundo")
@@ -867,9 +1181,9 @@ async def cmd_rollback(
     await interaction.followup.send(("✅ " if ok else "❌ ") + msg)
 
 
-@bot.tree.command(name="subir-mundo", description="Sube un archivo .wld desde Discord al repo privado de respaldos")
+@bot.tree.command(name="subir-mundo", description="Sube un .wld, valida anti-corrupción, analiza jefes y actualiza /progreso")
 @app_commands.describe(
-    archivo="Archivo .wld (si pesa <= 10 MB)",
+    archivo="Archivo .wld",
     nombre="Nombre destino en el servidor (ej: Maestro)",
 )
 async def cmd_subir_mundo(
@@ -890,41 +1204,46 @@ async def cmd_subir_mundo(
     clean_name = re.sub(r"[^a-zA-Z0-9_\- ]", "", nombre).strip() or "Maestro"
     target_filename = f"{clean_name}.wld"
     content = await archivo.read()
+
     ok, msg = await bot.upload_world_bytes(
         target_filename,
         content,
         f"Upload {target_filename} by {interaction.user.display_name}",
     )
-    if ok:
-        state.world_name = clean_name
+    if not ok:
+        await interaction.followup.send(f"❌ {msg}")
+        return
+
+    state.world_name = clean_name
+    embed = None
+    try:
+        info = await asyncio.to_thread(parse_wld_header, content)
+        state.merge_world_info(info)
+        await bot.save_stats_to_github()
+        embed = build_world_summary_embed(info, "📦 Mundo subido y analizado")
+    except Exception as exc:
+        log.warning("No se pudo analizar el .wld recién subido: %s", exc)
+
+    if embed:
         await interaction.followup.send(
-            f"✅ {msg}\nSe guardó copia de seguridad del mundo anterior (si existía).\n"
-            f"Ahora usa **`/prender mundo:{clean_name}`** para jugarlo."
+            content=f"✅ {msg}\nUsa **`/prender mundo:{clean_name}`** para jugarlo.",
+            embed=embed,
         )
     else:
-        await interaction.followup.send(f"❌ {msg}")
+        await interaction.followup.send(
+            f"✅ {msg}\nUsa **`/prender mundo:{clean_name}`** para jugarlo."
+        )
 
 
 @bot.tree.command(name="descargar-mundo", description="Envía el archivo .wld actual desde el repo privado")
 @app_commands.describe(mundo="Nombre del mundo (por defecto: Maestro)")
 async def cmd_descargar_mundo(interaction: discord.Interaction, mundo: str = "Maestro") -> None:
     await interaction.response.defer(thinking=True, ephemeral=True)
-    if not GITHUB_TOKEN or not BACKUP_REPO or not bot.http_session:
-        await interaction.followup.send("❌ Falta configurar `GITHUB_TOKEN`.", ephemeral=True)
-        return
     filename = mundo if mundo.endswith(".wld") else f"{mundo}.wld"
-    url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(filename)}"
-    async with bot.http_session.get(url, headers=github_headers()) as resp:
-        if resp.status != 200:
-            await interaction.followup.send(f"❌ No encontré `{filename}` en `{BACKUP_REPO}`.", ephemeral=True)
-            return
-        info = await resp.json()
-        dl_url = info.get("download_url")
-        if not dl_url:
-            await interaction.followup.send("❌ No se pudo obtener enlace de descarga.", ephemeral=True)
-            return
-        async with bot.http_session.get(dl_url) as rfile:
-            data = await rfile.read()
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}", ephemeral=True)
+        return
     if len(data) > 9 * 1024 * 1024:
         await interaction.followup.send(
             f"⚠️ El archivo pesa {len(data)/(1024*1024):.1f} MB (límite de adjunto gratis de Discord). "
@@ -932,7 +1251,6 @@ async def cmd_descargar_mundo(interaction: discord.Interaction, mundo: str = "Ma
             ephemeral=True,
         )
         return
-    import io
     await interaction.followup.send(
         content=f"📦 Aquí tienes **`{filename}`** actualizado:",
         file=discord.File(io.BytesIO(data), filename=filename),

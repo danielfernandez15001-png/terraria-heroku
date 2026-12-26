@@ -99,6 +99,7 @@ jobs:
           git -C "$BACKUP_DIR" config user.email "bot@terraria-relay.local"
 
       - name: Ejecutar Terraria + playit.gg + Bridge Discord + Auto-Backup
+        id: main
         run: |
           set -euo pipefail
           if [ -z "${PLAYIT_SECRET}" ]; then
@@ -129,9 +130,31 @@ jobs:
               -d "$payload" >/dev/null 2>&1 || true
           }
 
+          validate_world() {
+            local file="$1"
+            if [ ! -f "$file" ]; then
+              return 1
+            fi
+            local size
+            size=$(stat -c%s "$file" 2>/dev/null || echo 0)
+            if [ "$size" -lt 4096 ]; then
+              echo "[shield] Rechazado: tamaño sospechoso (${size} bytes)."
+              return 1
+            fi
+            if ! head -c 16 "$file" | grep -qa "relogic"; then
+              echo "[shield] Rechazado: cabecera 'relogic' inválida."
+              return 1
+            fi
+            return 0
+          }
+
           push_backup() {
             if [ -z "${BACKUP_REPO}" ] || [ -z "${BACKUP_TOKEN}" ] || [ ! -f "$WORLD_FILE" ]; then
               return 0
+            fi
+            if ! validate_world "$WORLD_FILE"; then
+              send_event '{"event":"warning","message":"🛡️ Escudo anti-corrupción bloqueó un backup inválido. Se conserva el último bueno."}'
+              return 1
             fi
             cp "$WORLD_FILE" "$BACKUP_DIR/${WORLD_NAME}.wld"
             git -C "$BACKUP_DIR" add "${WORLD_NAME}.wld"
@@ -187,10 +210,34 @@ jobs:
                 p="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg p "$p" '{event:"player_leave",player:$p}')
                 send_event "$payload"
+              elif [[ "$line" =~ ^(.+)\ has\ awoken!$ ]]; then
+                boss="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg b "$boss" '{event:"boss_awoken",boss:$b}')
+                send_event "$payload"
               elif [[ "$line" =~ ^(.+)\ has\ been\ defeated!$ ]]; then
                 boss="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg b "$boss" '{event:"boss_defeated",boss:$b}')
                 send_event "$payload"
+              elif [[ "$line" == *"The ancient spirits of light and dark have been released."* ]]; then
+                send_event '{"event":"world_event","emoji":"🔥","label":"¡Los espíritus de la luz y la oscuridad han sido liberados! (HARDMODE ACTIVADO)"}'
+              elif [[ "$line" == *"A meteorite has landed!"* ]]; then
+                send_event '{"event":"world_event","emoji":"☄️","label":"¡Un meteorito ha caído!"}'
+              elif [[ "$line" == *"Traveling Merchant has arrived!"* ]]; then
+                send_event '{"event":"world_event","emoji":"🧙","label":"¡El Mercader Ambulante ha llegado!"}'
+              elif [[ "$line" == *"Traveling Merchant has departed!"* ]]; then
+                send_event '{"event":"world_event","emoji":"👋","label":"El Mercader Ambulante se ha ido."}'
+              elif [[ "$line" == *"You feel an evil presence watching you..."* ]]; then
+                send_event '{"event":"world_event","emoji":"👁️","label":"Aviso nocturno: Sientes una presencia maligna... (Ojo de Cthulhu)"}'
+              elif [[ "$line" == *"This is going to be a terrible night..."* ]]; then
+                send_event '{"event":"world_event","emoji":"👀","label":"Aviso nocturno: Esta va a ser una noche terrible... (Los Gemelos)"}'
+              elif [[ "$line" == *"You feel vibrations from deep below..."* ]]; then
+                send_event '{"event":"world_event","emoji":"🐛","label":"Aviso nocturno: Vibraciones desde lo profundo... (El Destructor)"}'
+              elif [[ "$line" == *"The air is getting colder around you..."* ]]; then
+                send_event '{"event":"world_event","emoji":"💀","label":"Aviso nocturno: El aire se vuelve más frío... (Skeletron Prime)"}'
+              elif [[ "$line" == *"The jungle grows restless..."* ]]; then
+                send_event '{"event":"world_event","emoji":"🌿","label":"¡La jungla se agita! (Plantera disponible)"}'
+              elif [[ "$line" == *"Screams are echoing from the dungeon..."* ]]; then
+                send_event '{"event":"world_event","emoji":"👻","label":"Se escuchan gritos en la mazmorra..."}'
               elif [[ "$line" == *"The Blood Moon is rising..."* ]]; then
                 send_event '{"event":"world_event","emoji":"🩸","label":"¡Está saliendo una Luna de Sangre!"}'
               elif [[ "$line" == *"A solar eclipse is happening!"* ]]; then
@@ -279,6 +326,11 @@ jobs:
                     sleep 6
                     push_backup || true
                     send_event '{"event":"warning","message":"💾 Guardado y respaldo manual completado."}'
+                  elif [ "$CTYPE" = "restart" ]; then
+                    echo "Reinicio en caliente desde Discord" > "$STOP_REASON_FILE"
+                    echo "restart=true" >> "$GITHUB_OUTPUT"
+                    echo "say [AVISO] Reinicio en caliente ordenado desde Discord! Guardando y volviendo en ~1 min..." >&3 || true
+                    SHUTDOWN_AT=$NOW_TS
                   elif [ "$CTYPE" = "shutdown" ]; then
                     MINS=$(echo "$RESP" | jq -r ".commands[$i].minutes // 0")
                     if [ "$MINS" -le 0 ]; then
@@ -341,8 +393,8 @@ jobs:
 
           shutdown_graceful
 
-      - name: Disparar siguiente relevo (si auto_relay = true)
-        if: inputs.auto_relay == true
+      - name: Disparar siguiente relevo (si auto_relay = true o /reiniciar)
+        if: inputs.auto_relay == true || steps.main.outputs.restart == 'true'
         run: |
           echo "[relay] Lanzando siguiente instancia de Terraria Relay..."
           gh workflow run terraria-relay.yml \
@@ -351,5 +403,5 @@ jobs:
             -f world_size="${WORLD_SIZE}" \
             -f difficulty="${DIFFICULTY}" \
             -f max_players="${MAX_PLAYERS}" \
-            -f auto_relay="true" \
+            -f auto_relay="${AUTO_RELAY}" \
             -f backup_interval_min="${BACKUP_INTERVAL_MIN}"
