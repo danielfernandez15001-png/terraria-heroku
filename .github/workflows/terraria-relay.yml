@@ -1,0 +1,204 @@
+name: Terraria Relay (GitHub Actions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      world_name:
+        description: "Nombre del mundo (.wld)"
+        required: false
+        default: "Maestro"
+      world_size:
+        description: "1=Pequeño, 2=Mediano, 3=Grande"
+        required: false
+        default: "2"
+      difficulty:
+        description: "0=Clásico, 1=Experto, 2=Maestro, 3=Viaje"
+        required: false
+        default: "2"
+      max_players:
+        description: "Máximo de jugadores"
+        required: false
+        default: "6"
+      auto_relay:
+        description: "Relevo automático cada ~5h30m (cuidado: gasta minutos si se olvida prendido)"
+        required: false
+        type: boolean
+        default: false
+      backup_interval_min:
+        description: "Cada cuántos minutos respaldar el mundo en la rama backups"
+        required: false
+        default: "15"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: terraria-live-server
+  cancel-in-progress: false
+
+jobs:
+  terraria-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TERRARIA_VERSION: "1462"
+      WORLD_NAME: ${{ inputs.world_name || 'Maestro' }}
+      WORLD_SIZE: ${{ inputs.world_size || '2' }}
+      DIFFICULTY: ${{ inputs.difficulty || '2' }}
+      MAX_PLAYERS: ${{ inputs.max_players || '6' }}
+      AUTO_RELAY: ${{ inputs.auto_relay }}
+      BACKUP_INTERVAL_MIN: ${{ inputs.backup_interval_min || '15' }}
+      SERVER_PASSWORD: ${{ secrets.SERVER_PASSWORD }}
+      PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ca-certificates curl unzip libicu-dev libstdc++6
+
+      - name: Descargar Terraria Dedicated Server y playit.gg
+        run: |
+          mkdir -p "$HOME/terraria-srv" "$HOME/worlds" "$HOME/.config/playit_gg"
+          curl -fsSL "https://terraria.org/api/download/pc-dedicated-server/terraria-server-${TERRARIA_VERSION}.zip" -o /tmp/terraria.zip
+          unzip -q /tmp/terraria.zip -d /tmp/terraria
+          cp -r "/tmp/terraria/${TERRARIA_VERSION}/Linux/." "$HOME/terraria-srv/"
+          chmod +x "$HOME/terraria-srv/TerrariaServer.bin.x86_64"
+          rm -rf /tmp/terraria.zip /tmp/terraria
+
+          curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-cli-linux-amd64" -o /usr/local/bin/playit \
+            || curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/download/v0.15.26/playit-linux-amd64" -o /usr/local/bin/playit
+          chmod +x /usr/local/bin/playit
+
+      - name: Restaurar mundo desde la rama backups
+        run: |
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          BACKUP_DIR="$HOME/world-backup"
+          rm -rf "$BACKUP_DIR"
+
+          if git clone --depth 1 --branch backups "$REPO_URL" "$BACKUP_DIR" 2>/dev/null; then
+            if [ -f "$BACKUP_DIR/${WORLD_NAME}.wld" ]; then
+              cp "$BACKUP_DIR/${WORLD_NAME}.wld" "$HOME/worlds/${WORLD_NAME}.wld"
+              echo "Mundo restaurado: ${WORLD_NAME}.wld"
+            else
+              echo "Rama backups encontrada, pero no existe ${WORLD_NAME}.wld. Se generará uno nuevo."
+            fi
+          else
+            echo "Rama backups no existe aún. Se creará al primer guardado."
+            mkdir -p "$BACKUP_DIR"
+            git -C "$BACKUP_DIR" init -b backups
+            git -C "$BACKUP_DIR" remote add origin "$REPO_URL"
+          fi
+
+          git -C "$BACKUP_DIR" config user.name "terraria-actions-bot"
+          git -C "$BACKUP_DIR" config user.email "bot@terraria-relay.local"
+
+      - name: Ejecutar Terraria + playit.gg + Auto-Backup
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAYIT_SECRET}" ]; then
+            echo "::error::Falta el secret PLAYIT_SECRET en Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          WORLD_FILE="$HOME/worlds/${WORLD_NAME}.wld"
+          CONFIG_FILE="$HOME/terraria-srv/serverconfig.txt"
+          BACKUP_DIR="$HOME/world-backup"
+          FIFO="/tmp/terraria.in"
+
+          cat > "$CONFIG_FILE" <<EOF
+          world=${WORLD_FILE}
+          worldpath=$HOME/worlds/
+          autocreate=${WORLD_SIZE}
+          worldname=${WORLD_NAME}
+          difficulty=${DIFFICULTY}
+          maxplayers=${MAX_PLAYERS}
+          port=7777
+          password=${SERVER_PASSWORD}
+          secure=1
+          upnp=0
+          EOF
+
+          push_backup() {
+            if [ ! -f "$WORLD_FILE" ]; then
+              return 0
+            fi
+            cp "$WORLD_FILE" "$BACKUP_DIR/${WORLD_NAME}.wld"
+            git -C "$BACKUP_DIR" add "${WORLD_NAME}.wld"
+            if git -C "$BACKUP_DIR" diff --cached --quiet; then
+              echo "[backup] Sin cambios nuevos en ${WORLD_NAME}.wld."
+              return 0
+            fi
+            git -C "$BACKUP_DIR" commit -m "Backup ${WORLD_NAME} $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            git -C "$BACKUP_DIR" push -u origin backups || echo "[backup] ERROR al hacer push"
+          }
+
+          echo "[playit] Iniciando túnel TCP hacia 127.0.0.1:7777..."
+          printf 'secret_key = "%s"\n' "${PLAYIT_SECRET}" > "$HOME/.config/playit_gg/playit.toml"
+          playit --secret "${PLAYIT_SECRET}" > /tmp/playit.log 2>&1 &
+          PLAYIT_PID=$!
+          sleep 3
+          if ! kill -0 "$PLAYIT_PID" 2>/dev/null; then
+            echo "[playit] Falló al iniciar. Log:"
+            cat /tmp/playit.log || true
+            exit 1
+          fi
+
+          rm -f "$FIFO"
+          mkfifo "$FIFO"
+          exec 3<> "$FIFO"
+
+          echo "[terraria] Iniciando Terraria ${TERRARIA_VERSION}: ${WORLD_NAME} (size=${WORLD_SIZE}, difficulty=${DIFFICULTY}, max=${MAX_PLAYERS})..."
+          "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" &
+          TERRARIA_PID=$!
+
+          shutdown() {
+            echo "[shutdown] Guardando mundo y apagando..."
+            if kill -0 "$TERRARIA_PID" 2>/dev/null; then
+              echo "save" >&3 || true
+              sleep 5
+              echo "exit" >&3 || true
+              wait "$TERRARIA_PID" 2>/dev/null || true
+            fi
+            push_backup || true
+            kill "$PLAYIT_PID" 2>/dev/null || true
+            exec 3>&- || true
+            rm -f "$FIFO"
+          }
+          trap shutdown SIGTERM SIGINT EXIT
+
+          START_TS=$(date +%s)
+          MAX_SECONDS=$((5 * 3600 + 30 * 60)) # 5h 30m safe window before GitHub 6h cap
+          INTERVAL_SECONDS=$((BACKUP_INTERVAL_MIN * 60))
+
+          while kill -0 "$TERRARIA_PID" 2>/dev/null; do
+            sleep "$INTERVAL_SECONDS"
+            if kill -0 "$TERRARIA_PID" 2>/dev/null; then
+              echo "[backup] Guardado periódico..."
+              echo "save" >&3 || true
+              sleep 8
+              push_backup || true
+            fi
+
+            NOW_TS=$(date +%s)
+            ELAPSED=$((NOW_TS - START_TS))
+            if [ "$ELAPSED" -ge "$MAX_SECONDS" ]; then
+              echo "[relay] Se alcanzaron las 5h 30m. Cerrando limpiamente para relevo..."
+              break
+            fi
+          done
+
+      - name: Disparar siguiente relevo (si auto_relay = true)
+        if: inputs.auto_relay == true
+        run: |
+          echo "[relay] Lanzando siguiente instancia de Terraria Relay..."
+          gh workflow run terraria-relay.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            -f world_name="${WORLD_NAME}" \
+            -f world_size="${WORLD_SIZE}" \
+            -f difficulty="${DIFFICULTY}" \
+            -f max_players="${MAX_PLAYERS}" \
+            -f auto_relay="true" \
+            -f backup_interval_min="${BACKUP_INTERVAL_MIN}"
