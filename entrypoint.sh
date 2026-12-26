@@ -3,9 +3,9 @@ set -euo pipefail
 
 # --- Configuration via Heroku Config Vars ---
 WORLD_NAME="${WORLD_NAME:-Maestro}"
-WORLD_SIZE="${WORLD_SIZE:-1}"            # 1=Small (recommended for 512MB), 2=Medium, 3=Large
+WORLD_SIZE="${WORLD_SIZE:-2}"            # 1=Small, 2=Medium, 3=Large
 DIFFICULTY="${DIFFICULTY:-2}"            # 0=Classic, 1=Expert, 2=Master, 3=Journey
-MAX_PLAYERS="${MAX_PLAYERS:-4}"
+MAX_PLAYERS="${MAX_PLAYERS:-6}"
 SERVER_PASSWORD="${SERVER_PASSWORD:-}"
 SERVER_PORT="${SERVER_PORT:-7777}"
 BACKUP_INTERVAL="${BACKUP_INTERVAL:-900}" # Seconds between GitHub backups (default 15 min)

@@ -14,8 +14,8 @@
       "value": "Maestro"
     },
     "WORLD_SIZE": {
-      "description": "1=Pequeño (recomendado para 512MB RAM), 2=Mediano, 3=Grande",
-      "value": "1"
+      "description": "1=Pequeño, 2=Mediano, 3=Grande",
+      "value": "2"
     },
     "DIFFICULTY": {
       "description": "0=Clásico, 1=Experto, 2=Maestro, 3=Viaje",
@@ -23,7 +23,7 @@
     },
     "MAX_PLAYERS": {
       "description": "Máximo de jugadores simultáneos",
-      "value": "4"
+      "value": "6"
     },
     "SERVER_PASSWORD": {
       "description": "Contraseña del servidor (opcional)",

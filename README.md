@@ -6,7 +6,7 @@ Servidor dedicado de **Terraria 1.4.6.2** (vanilla, compatible con crossplay PC/
 - `heroku.yml` — Configura Heroku para construir el `Dockerfile` como proceso `worker`.
 - `Dockerfile` — Instala **TerrariaServer 1.4.6.2** (Linux) y **playit.gg**.
 - `entrypoint.sh` — Arranca Terraria + `playit.gg`, restaura el mundo `.wld` desde GitHub al iniciar, guarda cada 15 min y respalda al recibir `SIGTERM` (cuando Heroku reinicia el dyno cada ~24 h).
-- `app.json` — Valores por defecto (Modo Maestro, Mundo Pequeño, 4 jugadores).
+- `app.json` — Valores por defecto (Modo Maestro, Mundo Mediano, 6 jugadores).
 
 ## Pasos para desplegar en tu app `terraria`
 
@@ -24,9 +24,9 @@ heroku stack:set container -a terraria
 | Variable | Valor recomendado |
 | :--- | :--- |
 | `WORLD_NAME` | `Maestro` |
-| `WORLD_SIZE` | `1` *(Pequeño — recomendado para 512 MB RAM)* |
+| `WORLD_SIZE` | `2` *(Mediano — nota: en 512 MB RAM puede ir justo si entran los 6 a la vez)* |
 | `DIFFICULTY` | `2` *(Modo Maestro)* |
-| `MAX_PLAYERS` | `4` |
+| `MAX_PLAYERS` | `6` |
 | `SERVER_PASSWORD` | Tu contraseña (opcional) |
 | `PLAYIT_SECRET` | Tu clave secreta de playit.gg *(ver paso 4)* |
 | `GITHUB_BACKUP_REPO` | `danielfernandez15001-png/terraria-heroku` |
