@@ -187,6 +187,34 @@ jobs:
                 p="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg p "$p" '{event:"player_leave",player:$p}')
                 send_event "$payload"
+              elif [[ "$line" =~ ^(.+)\ has\ been\ defeated!$ ]]; then
+                boss="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg b "$boss" '{event:"boss_defeated",boss:$b}')
+                send_event "$payload"
+              elif [[ "$line" == *"The Blood Moon is rising..."* ]]; then
+                send_event '{"event":"world_event","emoji":"🩸","label":"¡Está saliendo una Luna de Sangre!"}'
+              elif [[ "$line" == *"A solar eclipse is happening!"* ]]; then
+                send_event '{"event":"world_event","emoji":"☀️","label":"¡Está ocurriendo un Eclipse Solar!"}'
+              elif [[ "$line" == *"A goblin army is approaching"* ]]; then
+                send_event '{"event":"world_event","emoji":"⚔️","label":"¡Un Ejército de Duendes se aproxima!"}'
+              elif [[ "$line" == *"The Frost Legion is approaching"* ]]; then
+                send_event '{"event":"world_event","emoji":"❄️","label":"¡La Legión de Escarcha se aproxima!"}'
+              elif [[ "$line" == *"Pirates are approaching"* ]]; then
+                send_event '{"event":"world_event","emoji":"🏴‍☠️","label":"¡Los Piratas están atacando!"}'
+              elif [[ "$line" == *"Martians are invading!"* ]]; then
+                send_event '{"event":"world_event","emoji":"🛸","label":"¡Los Marcianos están invadiendo!"}'
+              elif [[ "$line" == *"The Pumpkin Moon is rising..."* ]]; then
+                send_event '{"event":"world_event","emoji":"🎃","label":"¡Está saliendo la Luna Calabaza!"}'
+              elif [[ "$line" == *"The Frost Moon is rising..."* ]]; then
+                send_event '{"event":"world_event","emoji":"🎄","label":"¡Está saliendo la Luna Helada!"}'
+              elif [[ "$line" == *"Slime is falling from the sky!"* ]]; then
+                send_event '{"event":"world_event","emoji":"🟢","label":"¡Lluvia de Slimes!"}'
+              elif [[ "$line" == *"The Old One's Army is approaching!"* ]]; then
+                send_event '{"event":"world_event","emoji":"🛡️","label":"¡El Ejército del Antiguo se acerca!"}'
+              elif [[ "$line" =~ ^([A-Za-z0-9_][A-Za-z0-9_\ -]{0,20})\ (was\ slain|was\ eviscerated|was\ murdered|was\ killed|was\ smashed|was\ torn|was\ ripped|was\ eaten|was\ crushed|was\ blown|was\ burned|was\ frozen|was\ shredded|fell\ to|drowned|suffocated|didn\'t\ bounce|tried\ to\ swim|couldn\'t\ handle|got\ rekt|became\ a\ statistic) ]]; then
+                p="${BASH_REMATCH[1]}"
+                payload=$(jq -nc --arg p "$p" --arg m "$line" '{event:"player_death",player:$p,message:$m}')
+                send_event "$payload"
               fi
             done
           ) &
@@ -244,6 +272,13 @@ jobs:
                   if [ "$CTYPE" = "say" ]; then
                     MSG=$(echo "$RESP" | jq -r ".commands[$i].message")
                     echo "say $MSG" >&3 || true
+                  elif [ "$CTYPE" = "save" ]; then
+                    echo "[backup] Guardado manual ordenado desde Discord..."
+                    echo "say [AVISO] Guardando mundo (respaldo manual)..." >&3 || true
+                    echo "save" >&3 || true
+                    sleep 6
+                    push_backup || true
+                    send_event '{"event":"warning","message":"💾 Guardado y respaldo manual completado."}'
                   elif [ "$CTYPE" = "shutdown" ]; then
                     MINS=$(echo "$RESP" | jq -r ".commands[$i].minutes // 0")
                     if [ "$MINS" -le 0 ]; then
