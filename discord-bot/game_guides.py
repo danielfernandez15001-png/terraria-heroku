@@ -807,9 +807,68 @@ AUTO_ROLES_CATALOG: list[dict] = [
         "hoist": False,
         "desc": "Tener 10+ piezas marcadas en tu `/crafteo`.",
     },
+    # v9: 4 New Competitive Crowns
+    {
+        "key": "first_blood",
+        "name": "🩸 Primera Sangre",
+        "color": 0xDC143C,
+        "category": "crown",
+        "hoist": False,
+        "desc": "Primero en morir durante la sesión actual.",
+    },
+    {
+        "key": "night_owl",
+        "name": "🌙 Búho Nocturno",
+        "color": 0x4B0082,
+        "category": "crown",
+        "hoist": False,
+        "desc": "Más tiempo jugado de madrugada (12 AM–6 AM VET, mín. 15 min).",
+    },
+    {
+        "key": "richest_bettor",
+        "name": "💰 Magnate de la Base",
+        "color": 0xF1C40F,
+        "category": "crown",
+        "hoist": False,
+        "desc": "Más monedas virtuales acumuladas en `/apuesta` (mín. >1,000).",
+    },
+    {
+        "key": "challenge_king",
+        "name": "🎲 Rey de los Retos",
+        "color": 0xE67E22,
+        "category": "crown",
+        "hoist": False,
+        "desc": "Más puntos acumulados completando retos en `/reto`.",
+    },
+    # v9: 3 Fun Voted Roles (/votar-rol)
+    {
+        "key": "vote_lost",
+        "name": "🧭 El que Siempre se Pierde",
+        "color": 0x1ABC9C,
+        "category": "voted",
+        "hoist": False,
+        "desc": "Elegido por votación del grupo en `/votar-rol`.",
+    },
+    {
+        "key": "vote_traps",
+        "name": "💣 Amante de las Trampas",
+        "color": 0xE74C3C,
+        "category": "voted",
+        "hoist": False,
+        "desc": "Elegido por votación del grupo en `/votar-rol`.",
+    },
+    {
+        "key": "vote_nurse",
+        "name": "🏥 Cliente VIP de la Enfermera",
+        "color": 0xFF69B4,
+        "category": "voted",
+        "hoist": False,
+        "desc": "Elegido por votación del grupo en `/votar-rol`.",
+    },
 ]
 
 ROLE_BY_KEY: dict[str, dict] = {r["key"]: r for r in AUTO_ROLES_CATALOG}
+VOTED_ROLES: list[dict] = [r for r in AUTO_ROLES_CATALOG if r["category"] == "voted"]
 
 
 # --- 6 Optional Alert Subscription Types ---
@@ -855,7 +914,6 @@ def evaluate_achievements(
         ("🏠", "Pueblo Completo", "Rescatar a los 7 NPCs clave del mapa", rescuable_cnt >= 7, f"{rescuable_cnt}/7"),
         ("⚔️", "Bautizo de Fuego", "Sobrevivir a 10+ muertes grupales y 10h juntos", total_deaths >= 10 and total_hours >= 10.0, f"{total_deaths}m · {total_hours:.1f}h"),
     ]
-    # Bonus clarity if any event is cleared (kept strictly at 7 group medals)
     _ = events
 
     p_deaths = deaths.get(player_name, 0) if player_name else 0
@@ -877,3 +935,180 @@ def evaluate_achievements(
         ("🧪", "Maestro Artesano", "Marcar 10 piezas en `/crafteo`", craft_owned_count >= 10, f"{craft_owned_count}/10"),
     ]
     return group_medals, personal_medals
+
+
+# ============================================================================
+# v9 DATASETS: Shimmer, Challenges, Reforges, Fishing
+# ============================================================================
+
+SHIMMER_UPGRADES: list[dict] = [
+    {"id": 5337, "name": "Cristal vital", "how": "Lanza un **Cristal de vida** al Fulgor", "effect": "+20% regeneración de vida permanente"},
+    {"id": 5338, "name": "Fruta de la égida", "how": "Lanza una **Fruta de la vida** al Fulgor (Hardmode)", "effect": "+4 defensa permanente"},
+    {"id": 5339, "name": "Cristal arcano", "how": "Lanza un **Cristal de maná** al Fulgor", "effect": "+Regeneración de maná permanente"},
+    {"id": 5342, "name": "Ambrosia", "how": "Lanza cualquier **fruta** al Fulgor", "effect": "+5% vel. de minería y construcción permanente"},
+    {"id": 5341, "name": "Gusano de goma", "how": "Lanza un **Gusano dorado** al Fulgor", "effect": "+3 poder de pesca permanente"},
+    {"id": 5340, "name": "Perla galáctica", "how": "Lanza una **Perla rosa** al Fulgor", "effect": "+0.03 de suerte permanente"},
+    {"id": 5326, "name": "Pan artesanal", "how": "Cómpralo al **Esqueleto mercader** (luna nueva/cuarto menguante)", "effect": "+4 bloques de alcance de estaciones de crafteo"},
+    {"id": 5043, "name": "Favor del Dios Antorcha", "how": "Sobrevive al evento del **Dios Antorcha** (100 antorchas en cavernas)", "effect": "Convierte antorchas normales al bioma automáticamente"},
+    {"id": 5343, "name": "Mochila de vendedor ambulante", "how": "Lanza un **Sombrero de buhonero** al Fulgor", "effect": "+1 ítem extra permanente del Mercader Ambulante (todo el mundo)"},
+    {"id": 5336, "name": "Técnicas de combate avanzadas: volumen 2", "how": "Lanza un **Libro de hechizos** al Fulgor", "effect": "+Defensa y daño permanente para todos los NPCs del pueblo"},
+]
+
+SHIMMER_TRANSMUTATIONS_TEXT = (
+    "**🔄 Cambios 1:1 para evitar farmear el doble:**\n"
+    "• **Escudo de cruz ansata (Ankh):**\n"
+    "  Vendaje ↔ Armadura pulida · Bezoar ↔ Venda con ojos\n"
+    "  Reloj rápido ↔ Mapa tríptico · Megáfono ↔ Nazar\n"
+    "  Vitaminas ↔ Espejo de bolsillo\n"
+    "• **Accesorios del Pescador (Teléfono/Teleconcha):**\n"
+    "  Guía de pesca → Radio meteorológica → Sextante (en ciclo)\n"
+    "• **Accesorios de lava:**\n"
+    "  Piedra de magma ↔ **Talismán de lava** *(¡ahorra horas de cuevas!)*\n"
+    "• **Descrafteo gratis:** tira armas/accesorios crafteables para recuperar TODOS sus materiales y volver a fabricar buscando mejor reforja gratis.\n"
+    "• **Mejoras Post-Moon Lord:**\n"
+    "  Varita de la discordia → **Varita de la armonía** (sin enfriamiento)\n"
+    "  Clentaminator → **Terraformador** (más alcance y ahorra solución)\n"
+    "  Cubo de agua sin fondo → **Cubo de fulgor sin fondo**"
+)
+
+SHIMMER_LOCATION_TEXT = (
+    "**📍 Dónde encontrar el bioma Éter (Fulgor):**\n"
+    "• Siempre se genera en el **mismo lado del mundo que la Jungla**, entre el **Océano** y el borde interior de las **Cavernas**.\n"
+    "• Cava un pozo vertical debajo de la arena/playa de ese lado o cerca de donde empieza el bosque pegado al mar.\n"
+    "• Si te caes dentro del líquido brillante, entrarás en fase y atravesarás bloques hacia abajo (usa poción de recuperación o lleva ganchos/cuerdas).\n"
+    "• **Tip de equipo:** lleva el **Cubo de agua sin fondo** tras Moon Lord o usa teletransportadores hacia un Pilón cercano."
+)
+
+# --- Challenge Roulette (24 challenges for Master Mode) ---
+CHALLENGE_POOL: list[dict] = [
+    {"text": "Derrotar un jefe **sin usar pociones de buff** (solo curación).", "stage": "any", "points": 2},
+    {"text": "Pelear el próximo jefe **solo con yoyos**.", "stage": "any", "points": 2},
+    {"text": "Sobrevivir una **Luna de Sangre** completa con **0 muertes** del grupo.", "stage": "any", "points": 2},
+    {"text": "Construir una **casa temática** para 2 NPCs en el bioma de nieve.", "stage": "any", "points": 1},
+    {"text": "Hacer una **arena nueva de 3 pisos** con fogatas y linternas de corazón.", "stage": "any", "points": 1},
+    {"text": "Pescar **5 cajas** (de cualquier bioma) en una sola sesión.", "stage": "any", "points": 1},
+    {"text": "Conseguir una **montura o mascota rara** y presumirla en la base.", "stage": "any", "points": 1},
+    {"text": "Reorganizar y **renombrar al menos 4 cofres** de la base.", "stage": "any", "points": 1},
+    {"text": "Vencer un jefe usando **armaduras de un nivel inferior**.", "stage": "any", "points": 3},
+    {"text": "Completar **3 misiones seguidas** del Pescador en el mundo.", "stage": "any", "points": 1},
+    {"text": "Conseguir y colocar **2 Pilones distintos** conectados.", "stage": "pre", "points": 2},
+    {"text": "Matar al **Ojo de Cthulhu** usando solo **armas arrojadizas o arcos de madera/oro**.", "stage": "pre", "points": 2},
+    {"text": "Construir el **Hellevator** (túnel recto al Infierno) con cuerda o plataforma.", "stage": "pre", "points": 1},
+    {"text": "Desbloquear el **Favor del Dios Antorcha** en el subsuelo.", "stage": "pre", "points": 2},
+    {"text": "Vencer a **Abeja Reina** sin que nadie salga del bioma de la Jungla.", "stage": "pre", "points": 2},
+    {"text": "Derrotar a **Skeletron** con **0 muertes** en Modo Maestro.", "stage": "pre", "points": 3},
+    {"text": "Derrotar a **2 jefes distintos en la misma noche** de Terraria.", "stage": "any", "points": 3},
+    {"text": "Vencer al **Muro de Carne** sin usar Abegranadas ni Cañón de estrellas.", "stage": "pre", "points": 3},
+    {"text": "Derrotar un **jefe mecánico** usando solo armas de **una clase distinta** a la tuya.", "stage": "hm", "points": 2},
+    {"text": "Vencer a **2 jefes mecánicos** la misma noche.", "stage": "hm", "points": 3},
+    {"text": "Excavar una **cámara limpia de 100×80** para pelear contra Plantera.", "stage": "hm", "points": 2},
+    {"text": "Derrotar a **Duque Fishron** antes que a Golem.", "stage": "hm", "points": 3},
+    {"text": "Sobrevivir un **Eclipse Solar** completo sin morir.", "stage": "hm", "points": 2},
+    {"text": "Intentar vencer a la **Emperatriz de la Luz** (si es de día: ¡gloria eterna!).", "stage": "hm", "points": 3},
+]
+
+# --- Reforge Guides (7 sections) ---
+REFORGE_GUIDES: dict[str, dict] = {
+    "melee": {
+        "title": "⚔️ Reforjas de Guerrero",
+        "body": (
+            "• **Espadas, Lanzas y Manguales:** **`Legendario`** *(+15% daño, +10% velocidad, +5% crítico, +10% tamaño, +15% empuje)*.\n"
+            "• **Yoyos, Bumeranes y Armas sin empuje:** **`Piadoso`** *(+15% daño, +5% crítico, +15% empuje)* o **`Demoníaco`** *(+15% daño, +5% crítico)*.\n"
+            "• **Consejo Modo Maestro:** si el arma no tiene mucho alcance, `Legendario` ayuda más por el +10% de tamaño."
+        ),
+    },
+    "ranger": {
+        "title": "🏹 Reforjas de Tirador",
+        "body": (
+            "• **Arcos, Pistolas y Rifles:** **`Irreal`** *(+15% daño, +10% velocidad, +5% crítico, +10% vel. proyectil, +15% empuje)*.\n"
+            "• **Minishark / Megatiburón (sin empuje):** **`Demoníaco`** *(+15% daño, +5% crítico)* o **`Mortal`** *(+10% daño, +10% vel, +4% crítico)*.\n"
+            "• **Consejo:** en armas rápidas como Megatiburón, **`Rápido`** también funciona muy bien si andas corto de platino."
+        ),
+    },
+    "mage": {
+        "title": "🔮 Reforjas de Mago",
+        "body": (
+            "• **Casi todas las armas mágicas:** **`Mítico`** *(+15% daño, +10% velocidad, +5% crítico, -10% costo de maná, +15% empuje)*.\n"
+            "• **Armas sin empuje (ej. Último Prisma / Láser):** **`Demoníaco`** o **`Piadoso`**.\n"
+            "• **Alternativa barata:** **`Maestro`** *(+15% daño, +5% crítico, -10% maná)*."
+        ),
+    },
+    "summoner": {
+        "title": "👻 Reforjas de Invocador",
+        "body": (
+            "• **Báculos de súbditos y centinelas:** **`Despiadado`** *(+18% daño, +10% empuje)* — ¡los súbditos **no hacen críticos**, así que puro daño gana!\n"
+            "• **Látigos:** **`Legendario`** *(+15% daño, +10% velocidad, +10% tamaño = más alcance de látigo)*.\n"
+            "• **Alternativa para súbditos:** **`Mítico`** solo si necesitas ahorrar maná al invocar."
+        ),
+    },
+    "accesorios": {
+        "title": "💍 Reforjas de Accesorios (Modo Maestro)",
+        "body": (
+            "• **`Protector` (+4 defensa):** brutal al inicio y Pre-Hardmode (con 6 accesorios son **+24 defensa** = mucho menos daño por golpe).\n"
+            "• **`Amenazante` (+4% daño):** el estándar para jefes duros de Hardmode y para **Invocador** (súbditos no critean).\n"
+            "• **`Afortunado` (+4% crítico):** excelente combinado con *Amenazante* para Tirador/Mago/Guerrero.\n"
+            "• **`Rápido` (+4% velocidad):** útil para correr del Muro de Carne, Emperatriz o Duque Fishron.\n"
+            "• **Recomendación:** Pre-HM usa todo *Protector*; en Hardmode mezcla *Amenazante* / *Protector* según qué tanto mueras."
+        ),
+    },
+    "herramientas": {
+        "title": "⛏️ Reforjas de Herramientas",
+        "body": (
+            "• **Picos, Hachas y Martillos:** **`Ligero`** *(+15% velocidad de uso — el poder de pico no cambia, solo la rapidez)*.\n"
+            "• **Alternativa:** **`Ágil`** *(+10% velocidad)* si no quieres gastar mucho platino."
+        ),
+    },
+    "ahorro": {
+        "title": "💰 Cómo ahorrar platino al reforjar",
+        "body": (
+            "1. **Duende + Mecánica en Cavernas:** deja al Duende Chapucero viviendo solo junto a la Mecánica en el subsuelo (máx. 1 vecino extra) para el mayor descuento de felicidad.\n"
+            "2. **Descrafteo gratis en Fulgor:** para ítems crafteables (como *Filo de la noche* o *Botas de terrachispa*), tíralos al **Fulgor** y vuelve a fabricarlos hasta que salga buena reforja **¡sin gastar ni 1 moneda!**\n"
+            "3. **Tarjeta de descuento (Hardmode):** la sueltan los Piratas; baja 20% adicional todas las tiendas y reforjas."
+        ),
+    },
+}
+
+# --- Fishing Guides & Key Potion Fish ---
+FISHING_POTION_FISH: list[dict] = [
+    {"id": 2303, "name": "Pez de cueva blindado", "biome": "Subsuelo / Cavernas (cualquiera)", "potion": "Poción de resistencia (-10% daño)"},
+    {"id": 2318, "name": "Ebonkoi", "biome": "Corrupción (cualquier capa)", "potion": "Poción de ira (+10% daño)"},
+    {"id": 2319, "name": "Hemopiraña", "biome": "Carmesí (cualquier capa)", "potion": "Poción de furia (+10% crítico)"},
+    {"id": 2310, "name": "Prismita", "biome": "Bendición (Hardmode)", "potion": "Poción de fuerza vital (+20% vida máx)"},
+    {"id": 2305, "name": "Pez tigre carmesí", "biome": "Carmesí (cualquier capa)", "potion": "Poción alcanzacorazón"},
+    {"id": 2306, "name": "Mendo congelado", "biome": "Tundra / Nieve", "potion": "Poción de calor"},
+    {"id": 2311, "name": "Pez manteca multicolor", "biome": "Jungla subterránea", "potion": "Poción de invocación (+1 súbdito)"},
+    {"id": 2313, "name": "Bacalao doble", "biome": "Jungla (superficie)", "potion": "Poción de reserva de munición"},
+    {"id": 2309, "name": "Pez espectacular", "biome": "Subsuelo / Cavernas", "potion": "Poción de recuperación"},
+    {"id": 2312, "name": "Koi aletafina", "biome": "Infierno (en **LAVA**)", "potion": "Poción del infierno"},
+    {"id": 2315, "name": "Pez de obsidiana", "biome": "Infierno (en **LAVA**)", "potion": "Poción del infierno / piel obsidiana"},
+    {"id": 2314, "name": "Aleta de miel", "biome": "Colmenas (en **MIEL**)", "potion": "Curación +120 vida (consumible)"},
+]
+
+FISHING_GUIDES: dict[str, dict] = {
+    "cajas": {
+        "title": "🎁 Cajas de Pesca (Pre-HM y Hardmode)",
+        "body": (
+            "• **Cajas de Madera / Hierro / Oro** → en Hardmode salen como **Perla / Mitrilo / Titanio** (dan lingotes de Hardmode **sin romper altares**).\n"
+            "• **Cajas de Bioma:**\n"
+            "  - *Bosque / Océano:* Botas caminante acuático, objetos de playa.\n"
+            "  - *Nieve:* **Patines de hielo**, objetos de tundra.\n"
+            "  - *Jungla:* **Tobillera del viento**, esporas y botas de jungla.\n"
+            "  - *Mazmorra (tras Skeletron):* Escudo de cobalto y llaves/cofres.\n"
+            "  - *Infierno (lava):* **Talismán de lava** y **Rosa de obsidiana** *(clave para Terrachispa)*.\n"
+            "• **Tip:** ¿guardar tus cajas Pre-HM? No — desde 1.4 ya no cambian al entrar a Hardmode; ábrelas cuando necesites loot."
+        ),
+    },
+    "reglas": {
+        "title": "📏 Reglas de Estanques, Horarios y Cebos",
+        "body": (
+            "• **Tamaño mínimo sin penalización:**\n"
+            "  - **Agua:** ≥ **300 bloques** de líquido libre (ej. 15×20).\n"
+            "  - **Lava:** ≥ **200 bloques** (usa cebo del Infierno o caña Hotline).\n"
+            "  - **Miel:** ≥ **50 bloques**.\n"
+            "• **Mejores horas para pescar (+30% poder):** **4:30 AM – 6:00 AM** y **6:00 PM – 7:30 PM**.\n"
+            "• **Lluvia (+20%)** y **Luna llena (+10%)** multiplican tu suerte.\n"
+            "• **Cebos recomendados:** Cebo de aprendiz (15%) → Cebo de viajero (30%) → **Rondador encantado (35%)** *(gusano + estrella fugaz)* → **Cebo de maestro (50%)**."
+        ),
+    },
+}
+

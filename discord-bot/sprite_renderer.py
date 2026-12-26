@@ -765,7 +765,10 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
                 return ImageFont.truetype(path, size=size)
             except Exception:
                 pass
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _load_font_regular(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -778,7 +781,10 @@ def _load_font_regular(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFon
                 return ImageFont.truetype(path, size=size)
             except Exception:
                 pass
-    return _load_font(size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return _load_font(size)
 
 
 def _draw_text_outline(
@@ -922,9 +928,9 @@ def render_craft_card_png(
     spanish_map: dict[int, str],
 ) -> bytes:
     """Renders a visual Terraria crafting tracker card with real item sprites."""
-    width = 660
+    width = 700
     pad = 16
-    header_h = 68
+    header_h = 76
     col_gap = 12
     row_gap = 10
     card_w = (width - pad * 2 - col_gap) // 2
@@ -945,14 +951,14 @@ def render_craft_card_png(
         width=2,
     )
 
-    title_font = _load_font(18)
+    title_font = _load_font(19)
     sub_font = _load_font_regular(12)
-    name_font = _load_font(12)
+    name_font = _load_font(13)
     badge_font = _load_font(13)
     id_font = _load_font(10)
 
     # Header sprite box
-    hx, hy, hs = pad, pad + 6, 52
+    hx, hy, hs = pad, pad + 8, 56
     draw.rounded_rectangle(
         (hx, hy, hx + hs, hy + hs),
         radius=10,
@@ -961,7 +967,7 @@ def render_craft_card_png(
         width=2,
     )
     if not _paste_sprite(img, sprites.get(result_id), hx, hy, hs, pad=10):
-        _draw_text_outline(draw, (hx + 8, hy + 18), f"#{result_id}" if result_id else "?", id_font)
+        _draw_text_outline(draw, (hx + 8, hy + 20), f"#{result_id}" if result_id else "?", id_font)
 
     display_title = (
         get_item_display_name(result_id, spanish_map)
@@ -971,13 +977,19 @@ def render_craft_card_png(
     header_title = display_title
     if len(header_title) > 36:
         header_title = header_title[:35] + "…"
-    _draw_text_outline(draw, (hx + hs + 12, hy + 2), header_title, title_font, fill=(255, 232, 130, 255))
+    _draw_text_outline(draw, (hx + hs + 12, hy), header_title, title_font, fill=(255, 232, 130, 255))
     station_es = translate_station(station)
     draw.text(
-        (hx + hs + 12, hy + 28),
-        f"Estación: {station_es}  ·  Progreso de: {owner_label[:20]}"[:62],
+        (hx + hs + 12, hy + 25),
+        f"Estación: {station_es}"[:58],
         font=sub_font,
         fill=(195, 208, 240, 255),
+    )
+    draw.text(
+        (hx + hs + 12, hy + 42),
+        f"Progreso de: {owner_label[:32]}",
+        font=sub_font,
+        fill=(165, 200, 245, 255),
     )
 
     # Count ready ingredients
@@ -995,7 +1007,7 @@ def render_craft_card_png(
     bb = draw.textbbox((0, 0), badge_txt, font=badge_font)
     bw = (bb[2] - bb[0]) + 22
     bx = width - pad - bw
-    by = hy + 12
+    by = hy + 14
     draw.rounded_rectangle(
         (bx, by, bx + bw, by + 28),
         radius=12,
@@ -1051,11 +1063,11 @@ def render_craft_card_png(
         )
         if qty_req > 1:
             ing_disp = f"{ing_disp} ×{qty_req}"
-        if len(ing_disp) > 29:
-            ing_disp = ing_disp[:28] + "…"
+        if len(ing_disp) > 28:
+            ing_disp = ing_disp[:27] + "…"
 
         tx = sx + slot_s + 10
-        draw.text((tx, cy + 10), ing_disp, font=name_font, fill=(245, 248, 255, 255))
+        draw.text((tx, cy + 9), ing_disp, font=name_font, fill=(245, 248, 255, 255))
 
         if owned and in_base:
             status_txt = f"OK (Tu inv + Base: {base_qty}x)"
@@ -1070,13 +1082,13 @@ def render_craft_card_png(
             status_txt = f"Falta ({base_qty}/{qty_req} en base)"
             st_color = (255, 210, 110, 255)
         else:
-            status_txt = "Falta" + (" · tiene sub-receta" if has_sub else "")
+            status_txt = "Falta · tiene sub-receta" if has_sub else "Falta · ver dónde conseguir"
             st_color = (176, 190, 224, 255)
         draw.text((tx, cy + 31), status_txt[:34], font=sub_font, fill=st_color)
 
     draw.text(
         (pad, height - pad - 14),
-        "Usa los menús de abajo para marcar tus piezas o abrir sub-recetas de la Wiki.",
+        "Usa los menús de abajo para marcar piezas, abrir sub-recetas o ver dónde conseguirlas.",
         font=sub_font,
         fill=(152, 168, 210, 255),
     )
@@ -1232,7 +1244,8 @@ def _translate_drop_source(nameraw: str) -> str:
     m_bag = re.match(r"^Treasure Bag \((.+)\)$", clean, flags=re.I)
     if m_bag:
         inner = m_bag.group(1).strip()
-        return f"Bolsa del tesoro ({translate_boss_name(inner)})"
+        boss_es = translate_boss_name(inner).split(" (")[0].strip()
+        return f"Bolsa del tesoro ({boss_es})"
     mob_es = translate_mob_name(clean)
     if mob_es.lower() != clean.lower():
         return mob_es
@@ -1490,4 +1503,338 @@ def build_timelapse_gif(
             optimize=True,
         )
     return out.getvalue()
+
+
+# --- v9 Additions: Live Wiki Item Stats (/comparar) & Campaign Poster (/poster) ---
+_ITEM_STATS_CACHE: dict[str, dict] = {}
+
+_DAMAGE_TYPE_ES: dict[str, str] = {
+    "melee": "Cuerpo a cuerpo",
+    "ranged": "A distancia",
+    "magic": "Mágico",
+    "summon": "Invocación",
+    "throwing": "Arrojadizo",
+}
+
+_RARE_ES: dict[str, str] = {
+    "-1": "Gris (Común)",
+    "0": "Blanco",
+    "1": "Azul",
+    "2": "Verde",
+    "3": "Naranja",
+    "4": "Rojo claro",
+    "5": "Rosa",
+    "6": "Púrpura claro",
+    "7": "Lima",
+    "8": "Amarillo",
+    "9": "Cian",
+    "10": "Rojo",
+    "11": "Púrpura",
+    "12": "Arcoíris (Experto)",
+    "13": "Ámbar (Maestro)",
+    "-12": "Arcoíris (Experto)",
+    "-13": "Ámbar (Maestro)",
+}
+
+
+def _clean_sell_text(raw_sell: str) -> tuple[str, int]:
+    raw = html.unescape(str(raw_sell or ""))
+    if not raw.strip():
+        return "—", 0
+    m_val = re.search(r'data-sort-value="(\d+)"', raw)
+    sort_val = int(m_val.group(1)) if m_val else 0
+    m_title = re.search(r'title="([^"]+)"', raw)
+    txt = html.unescape(m_title.group(1)) if m_title else re.sub(r"<[^>]+>", " ", raw)
+    txt = html.unescape(txt).replace("\xa0", " ")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    replacements = [
+        (r"\bPlatinum\s+Coins?\b", "Platino"),
+        (r"\bGold\s+Coins?\b", "Oro"),
+        (r"\bSilver\s+Coins?\b", "Plata"),
+        (r"\bCopper\s+Coins?\b", "Cobre"),
+        (r"\bPlatinum\b", "Platino"),
+        (r"\bGold\b", "Oro"),
+        (r"\bSilver\b", "Plata"),
+        (r"\bCopper\b", "Cobre"),
+    ]
+    for pat, rep in replacements:
+        txt = re.sub(pat, rep, txt, flags=re.I)
+    return (txt or "—"), sort_val
+
+
+def _clean_tooltip_text(raw_tip: str) -> str:
+    txt = html.unescape(str(raw_tip or ""))
+    txt = re.sub(r"<br\s*/?>", " · ", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt).replace("\xa0", " ")
+    txt = re.sub(r"\s*·\s*", " · ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip(" ·")
+    return txt
+
+
+def _parse_first_num(val: object) -> float:
+    m = re.search(r"-?\d+(?:\.\d+)?", str(val or ""))
+    return float(m.group(0)) if m else 0.0
+
+
+async def fetch_wiki_item_stats(
+    session: Optional[aiohttp.ClientSession], item_names_en: list[str]
+) -> dict[str, dict]:
+    """Queries terraria.wiki.gg Cargo Items table for side-by-side comparison."""
+    out: dict[str, dict] = {}
+    missing: list[str] = []
+    seen: set[str] = set()
+    for nm in item_names_en:
+        clean = nm.strip()
+        low = clean.lower()
+        if not clean or low in seen:
+            continue
+        seen.add(low)
+        if low in _ITEM_STATS_CACHE:
+            out[low] = _ITEM_STATS_CACHE[low]
+        else:
+            missing.append(clean)
+
+    if not missing or session is None:
+        return out
+
+    in_clause = ",".join('"' + n.replace('"', '\\"') + '"' for n in missing[:10])
+    params = {
+        "action": "cargoquery",
+        "tables": "Items",
+        "fields": "name,itemid,type,damagetype,damage,knockback,critical,usetime,defense,rare,sell,mana,pick,axe,hammer,autoswing,velocity,tooltip",
+        "where": f"name IN ({in_clause})",
+        "limit": "20",
+        "format": "json",
+    }
+    try:
+        async with session.get(
+            _WIKI_API, params=params, headers=_UA, timeout=aiohttp.ClientTimeout(total=12)
+        ) as resp:
+            if resp.status != 200:
+                return out
+            data = await resp.json()
+    except Exception as exc:
+        log.warning("Cargo Items query falló (%s): %s", missing, exc)
+        return out
+
+    for row in data.get("cargoquery") or []:
+        t = row.get("title") or {}
+        name_en = html.unescape(str(t.get("name") or "")).strip()
+        if not name_en:
+            continue
+        low = name_en.lower()
+        dt_raw = str(t.get("damagetype") or "").strip().lower()
+        dt_es = _DAMAGE_TYPE_ES.get(dt_raw, dt_raw.capitalize() if dt_raw else "—")
+        rare_raw = str(t.get("rare") or "").strip()
+        rare_es = _RARE_ES.get(rare_raw, f"Nivel {rare_raw}" if rare_raw else "—")
+        sell_txt, sell_val = _clean_sell_text(str(t.get("sell") or ""))
+        item_id_raw = str(t.get("itemid") or "").strip()
+        entry = {
+            "name_en": name_en,
+            "itemid": int(item_id_raw) if item_id_raw.isdigit() else (_NAME_TO_ID.get(low) or 0),
+            "type": str(t.get("type") or "").replace("^", ", ").strip(),
+            "damagetype_es": dt_es,
+            "damage": _parse_first_num(t.get("damage")),
+            "knockback": _parse_first_num(t.get("knockback")),
+            "critical": _parse_first_num(t.get("critical")),
+            "usetime": _parse_first_num(t.get("usetime")),
+            "defense": _parse_first_num(t.get("defense")),
+            "mana": _parse_first_num(t.get("mana")),
+            "velocity": _parse_first_num(t.get("velocity")),
+            "pick": _parse_first_num(t.get("pick")),
+            "axe": _parse_first_num(t.get("axe")),
+            "hammer": _parse_first_num(t.get("hammer")),
+            "autoswing": str(t.get("autoswing") or "").strip().lower() in ("1", "true", "yes"),
+            "rare_num": int(rare_raw) if re.match(r"^-?\d+$", rare_raw) else 0,
+            "rare_es": rare_es,
+            "sell_es": sell_txt,
+            "sell_value": sell_val,
+            "tooltip": _clean_tooltip_text(str(t.get("tooltip") or "")),
+        }
+        _ITEM_STATS_CACHE[low] = entry
+        out[low] = entry
+    return out
+
+
+def render_campaign_poster_png(
+    world_title: str,
+    world_file: str,
+    difficulty_label: str,
+    size_label: str,
+    hardmode: bool,
+    evil_label: str,
+    seed: str,
+    ores: list[str],
+    boss_entries: list[tuple[str, str, bool]],
+    boss_sprites: dict[str, bytes],
+    total_deaths: int,
+    total_hours_txt: str,
+    npcs_rescued: int,
+    top_deaths_txt: str,
+    top_hours_txt: str,
+    best_streak_txt: str,
+) -> bytes:
+    """Renders an 860x580 campaign progress poster PNG with boss sprites and stats."""
+    width, height = 860, 580
+    img = Image.new("RGBA", (width, height), (14, 19, 40, 255))
+    draw = ImageDraw.Draw(img)
+
+    # Outer frame & subtle gradient bands
+    for y in range(height):
+        t = y / height
+        r = int(16 + t * 14)
+        g = int(22 + t * 14)
+        b = int(48 + t * 22)
+        draw.line((0, y, width, y), fill=(r, g, b, 255))
+    draw.rounded_rectangle(
+        (6, 6, width - 7, height - 7),
+        radius=18,
+        outline=(92, 120, 200, 255),
+        width=3,
+    )
+
+    f_title = _load_font(26)
+    f_sub = _load_font_regular(13)
+    f_badge = _load_font(12)
+    f_sec = _load_font(14)
+    f_boss = _load_font(10)
+    f_stat_lbl = _load_font_regular(11)
+    f_stat_val = _load_font(15)
+
+    # Header
+    pad = 24
+    _draw_text_outline(draw, (pad, 20), world_title[:32], f_title, fill=(255, 224, 118, 255))
+    draw.text(
+        (pad, 54),
+        f"{world_file}  ·  {size_label}  ·  {evil_label}  ·  Semilla: {seed or '—'}"[:74],
+        font=f_sub,
+        fill=(190, 206, 240, 255),
+    )
+    ores_txt = ", ".join(ores) if ores else "—"
+    draw.text(
+        (pad, 74),
+        f"Minerales: {ores_txt}"[:76],
+        font=f_sub,
+        fill=(152, 180, 228, 255),
+    )
+
+    # Badges on top-right
+    diff_txt = f"MODO {difficulty_label.upper()}"
+    hm_txt = "HARDMODE" if hardmode else "PRE-HARDMODE"
+    for idx_b, (btxt, bfill, bout) in enumerate([
+        (diff_txt, (128, 34, 42, 255), (255, 110, 110, 255)),
+        (hm_txt, (32, 108, 72, 255) if hardmode else (48, 62, 112, 255), (87, 242, 135, 255) if hardmode else (130, 156, 225, 255)),
+    ]):
+        bb = draw.textbbox((0, 0), btxt, font=f_badge)
+        bw = (bb[2] - bb[0]) + 24
+        bx = width - pad - bw
+        by = 22 + idx_b * 34
+        draw.rounded_rectangle((bx, by, bx + bw, by + 26), radius=10, fill=bfill, outline=bout, width=2)
+        draw.text((bx + 12, by + 6), btxt, font=f_badge, fill=(255, 255, 255, 255))
+
+    # Progress bar toward Moon Lord
+    total_b = max(1, len(boss_entries))
+    done_b = sum(1 for _, _, ok in boss_entries if ok)
+    pct = int(round(done_b * 100 / total_b))
+    bar_x0, bar_y0 = pad, 108
+    bar_w, bar_h = width - pad * 2, 24
+    draw.rounded_rectangle(
+        (bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + bar_h),
+        radius=12,
+        fill=(32, 40, 74, 255),
+        outline=(88, 110, 178, 255),
+        width=2,
+    )
+    if done_b > 0:
+        fill_w = max(22, int(bar_w * (done_b / total_b)))
+        draw.rounded_rectangle(
+            (bar_x0 + 2, bar_y0 + 2, bar_x0 + fill_w - 2, bar_y0 + bar_h - 2),
+            radius=10,
+            fill=(52, 198, 112, 255),
+        )
+    prog_txt = f"PROGRESO HACIA MOON LORD:  {done_b}/{total_b} JEFES  ({pct}%)"
+    pb = draw.textbbox((0, 0), prog_txt, font=f_badge)
+    ptw = pb[2] - pb[0]
+    _draw_text_outline(draw, (bar_x0 + (bar_w - ptw) // 2, bar_y0 + 5), prog_txt, f_badge)
+
+    # Boss Grid (6 columns x 3 rows)
+    draw.text((pad, 146), "JEFES DEL MUNDO", font=f_sec, fill=(255, 224, 130, 255))
+    cols = 6
+    gap_x, gap_y = 10, 10
+    tile_w = (width - pad * 2 - gap_x * (cols - 1)) // cols
+    tile_h = 84
+    grid_y = 170
+
+    for idx, (bkey, blabel, ok) in enumerate(boss_entries[:18]):
+        r, c = divmod(idx, cols)
+        tx = pad + c * (tile_w + gap_x)
+        ty = grid_y + r * (tile_h + gap_y)
+        if ok:
+            fill_c = (28, 72, 54, 255)
+            out_c = (87, 242, 135, 255)
+            name_c = (210, 255, 222, 255)
+        else:
+            fill_c = (30, 36, 64, 255)
+            out_c = (68, 82, 128, 255)
+            name_c = (150, 162, 196, 255)
+
+        draw.rounded_rectangle((tx, ty, tx + tile_w, ty + tile_h), radius=10, fill=fill_c, outline=out_c, width=2)
+        raw_sp = boss_sprites.get(bkey)
+        if raw_sp:
+            try:
+                sp = Image.open(io.BytesIO(raw_sp)).convert("RGBA")
+                if not ok:
+                    # Dim & subtly desaturate pending bosses
+                    gray = sp.convert("LA").convert("RGBA")
+                    alpha = sp.split()[3].point(lambda a: int(a * 0.45))
+                    gray.putalpha(alpha)
+                    sp = gray
+                max_s = 46
+                sw, sh = sp.size
+                scale = min(max_s / max(1, sw), max_s / max(1, sh))
+                nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
+                sp = sp.resize((nw, nh), Image.Resampling.NEAREST)
+                img.alpha_composite(sp, (tx + (tile_w - nw) // 2, ty + 8 + (max_s - nh) // 2))
+            except Exception:
+                pass
+        if ok:
+            # Green check pill in corner
+            draw.ellipse((tx + tile_w - 22, ty + 6, tx + tile_w - 6, ty + 22), fill=(52, 200, 112, 255))
+            draw.text((tx + tile_w - 18, ty + 7), "✓", font=f_boss, fill=(255, 255, 255, 255))
+
+        short = blabel.replace(" (Hardmode)", "").replace("Devoramundos / Cerebro", "Maldad")
+        if len(short) > 17:
+            short = short[:16] + "…"
+        nb = draw.textbbox((0, 0), short, font=f_boss)
+        ntw = nb[2] - nb[0]
+        draw.text((tx + (tile_w - ntw) // 2, ty + tile_h - 20), short, font=f_boss, fill=name_c)
+
+    # Bottom Stats Panel (2 rows x 3 cards)
+    stats_y = grid_y + 3 * tile_h + 2 * gap_y + 18
+    draw.text((pad, stats_y - 20), "ESTADÍSTICAS DEL GRUPO", font=f_sec, fill=(255, 224, 130, 255))
+    cards = [
+        ("💀 MUERTES TOTALES", str(total_deaths), (235, 92, 92, 255)),
+        ("⏱️ HORAS JUGADAS", total_hours_txt, (110, 185, 255, 255)),
+        ("🏠 NPCS RESCATADOS", f"{npcs_rescued}/7", (105, 240, 165, 255)),
+        ("🪦 LÍDER DE MUERTES", top_deaths_txt[:22], (255, 160, 120, 255)),
+        ("⏳ MÁS HORAS", top_hours_txt[:22], (140, 215, 255, 255)),
+        ("🔥 MEJOR RACHA", best_streak_txt[:22], (255, 220, 110, 255)),
+    ]
+    sw_cols = 3
+    sc_gap = 12
+    sc_w = (width - pad * 2 - sc_gap * (sw_cols - 1)) // sw_cols
+    sc_h = 46
+    for i, (clbl, cval, ccol) in enumerate(cards):
+        rr, cc = divmod(i, sw_cols)
+        cx = pad + cc * (sc_w + sc_gap)
+        cy = stats_y + 4 + rr * (sc_h + 8)
+        draw.rounded_rectangle((cx, cy, cx + sc_w, cy + sc_h), radius=9, fill=(28, 35, 68, 255), outline=(76, 96, 156, 255), width=2)
+        draw.text((cx + 12, cy + 7), clbl, font=f_stat_lbl, fill=(172, 188, 224, 255))
+        draw.text((cx + 12, cy + 23), cval, font=f_stat_val, fill=ccol)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
 

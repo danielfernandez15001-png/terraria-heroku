@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
@@ -33,12 +34,20 @@ from game_guides import (
     ALERT_TYPES,
     AUTO_ROLES_CATALOG,
     BOSS_PREP_GUIDES,
+    CHALLENGE_POOL,
     CLASS_META,
     CLASS_STAGE_GEAR,
+    FISHING_GUIDES,
+    FISHING_POTION_FISH,
     POTION_GUIDES,
     PYLON_GUIDES,
     PYLON_RULES_TEXT,
+    REFORGE_GUIDES,
     ROLE_BY_KEY,
+    SHIMMER_LOCATION_TEXT,
+    SHIMMER_TRANSMUTATIONS_TEXT,
+    SHIMMER_UPGRADES,
+    VOTED_ROLES,
     compute_potion_craftability,
     evaluate_achievements,
     get_boss_combat_tip,
@@ -49,14 +58,17 @@ from sprite_renderer import (
     build_timelapse_gif,
     check_which_have_recipes,
     compute_total_base_materials,
+    fetch_sprite_bytes,
     fetch_sprites_for_chests,
     fetch_sprites_for_ids,
     fetch_wiki_drops,
+    fetch_wiki_item_stats,
     fetch_wiki_recipes,
     get_craft_autocomplete,
     get_item_display_name,
     get_item_sprite_filename,
     get_npc_display_and_file,
+    render_campaign_poster_png,
     render_chest_grid_png,
     render_craft_card_png,
     resolve_item_name_en,
@@ -335,6 +347,16 @@ class ServerState:
         self.role_ids: dict[str, int] = {}
         self.role_holders_multi: dict[str, list[str]] = {}
 
+        # v9 persistent fields
+        self.user_shimmer_owned: dict[str, list[int]] = {}
+        self.coins: dict[str, int] = {}
+        self.active_bet: Optional[dict] = None
+        self.active_challenge: Optional[dict] = None
+        self.challenge_points: dict[str, int] = {}
+        self.night_playtime_seconds: dict[str, float] = {}
+        self.first_blood_player: Optional[str] = None
+        self.voted_role_holders: dict[str, str] = {}
+
         self.stats_sha: Optional[str] = None
         self.stats_dirty: bool = False
 
@@ -352,6 +374,9 @@ class ServerState:
         self.base_radius_x: int = 100
         self.base_radius_y: int = 60
         self.base_mode: str = "ambos"  # ambos | radio | nombrados
+
+    def get_coins(self, uid: str | int) -> int:
+        return int(self.coins.get(str(uid), 1000))
 
     def get_discord_id_for_player(self, name: str) -> Optional[str]:
         target = (name or "").strip().lower()
@@ -428,18 +453,25 @@ class ServerState:
         self.update_streak_for_player(player, reset=False)
         joined = self.player_joined_at.pop(player, None)
         if joined is not None:
-            elapsed = (datetime.now(timezone.utc) - joined).total_seconds()
+            now = datetime.now(timezone.utc)
+            elapsed = (now - joined).total_seconds()
             if elapsed > 0:
                 self.playtime_seconds[player] = self.playtime_seconds.get(player, 0.0) + elapsed
+                # 00:00–05:59 Venezuela (UTC-4) == 04:00–09:59 UTC
+                if 4 <= now.hour < 10:
+                    self.night_playtime_seconds[player] = self.night_playtime_seconds.get(player, 0.0) + elapsed
                 self.stats_dirty = True
 
     def flush_all_playtimes(self) -> None:
         now = datetime.now(timezone.utc)
+        is_night_vet = 4 <= now.hour < 10
         for player in list(self.player_joined_at.keys()):
             joined = self.player_joined_at[player]
             elapsed = (now - joined).total_seconds()
             if elapsed > 0:
                 self.playtime_seconds[player] = self.playtime_seconds.get(player, 0.0) + elapsed
+                if is_night_vet:
+                    self.night_playtime_seconds[player] = self.night_playtime_seconds.get(player, 0.0) + elapsed
                 self.stats_dirty = True
             self.player_joined_at[player] = now
         for player in list(self.player_alive_since.keys()):
@@ -671,7 +703,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v8.1).")
+        log.info("Slash commands sincronizados (v9).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -1053,6 +1085,35 @@ class TerrariaBot(discord.Client):
                         for k, vals in parsed["role_holders_multi"].items()
                         if isinstance(vals, list)
                     }
+                # v9 fields
+                if isinstance(parsed.get("user_shimmer_owned"), dict):
+                    state.user_shimmer_owned = {
+                        str(uid): [int(x) for x in vals if isinstance(x, int) or str(x).isdigit()]
+                        for uid, vals in parsed["user_shimmer_owned"].items()
+                        if isinstance(vals, list)
+                    }
+                if isinstance(parsed.get("coins"), dict):
+                    state.coins = {
+                        str(uid): int(v) for uid, v in parsed["coins"].items() if str(uid).isdigit()
+                    }
+                if isinstance(parsed.get("active_bet"), dict):
+                    state.active_bet = parsed["active_bet"]
+                if isinstance(parsed.get("active_challenge"), dict):
+                    state.active_challenge = parsed["active_challenge"]
+                if isinstance(parsed.get("challenge_points"), dict):
+                    state.challenge_points = {
+                        str(uid): int(v) for uid, v in parsed["challenge_points"].items() if str(uid).isdigit()
+                    }
+                if isinstance(parsed.get("night_playtime_seconds"), dict):
+                    state.night_playtime_seconds = {
+                        str(k): float(v) for k, v in parsed["night_playtime_seconds"].items()
+                    }
+                if parsed.get("first_blood_player"):
+                    state.first_blood_player = str(parsed["first_blood_player"])
+                if isinstance(parsed.get("voted_role_holders"), dict):
+                    state.voted_role_holders = {
+                        str(k): str(v) for k, v in parsed["voted_role_holders"].items() if k and str(v).isdigit()
+                    }
                 log.info(
                     "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
                     BACKUP_REPO,
@@ -1117,6 +1178,14 @@ class TerrariaBot(discord.Client):
                 "role_guild_id": state.role_guild_id,
                 "role_ids": state.role_ids,
                 "role_holders_multi": state.role_holders_multi,
+                "user_shimmer_owned": state.user_shimmer_owned,
+                "coins": state.coins,
+                "active_bet": state.active_bet,
+                "active_challenge": state.active_challenge,
+                "challenge_points": state.challenge_points,
+                "night_playtime_seconds": {k: round(v, 1) for k, v in state.night_playtime_seconds.items()},
+                "first_blood_player": state.first_blood_player,
+                "voted_role_holders": state.voted_role_holders,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             encoded = base64.b64encode(
@@ -1304,6 +1373,54 @@ class TerrariaBot(discord.Client):
             if str(uid).isdigit() and len(vals) >= 10:
                 desired["craft_master"].add(str(uid))
 
+        # v9 Crowns: first_blood, night_owl, richest_bettor, challenge_king
+        if state.first_blood_player:
+            fb_uid = state.get_discord_id_for_player(state.first_blood_player)
+            if fb_uid:
+                desired["first_blood"].add(fb_uid)
+                reasons["first_blood"] = f"{state.first_blood_player} murió primero esta sesión"
+
+        if linked_pairs:
+            night_cands = [
+                (float(state.night_playtime_seconds.get(p, 0.0)), p, u)
+                for p, u in linked_pairs
+                if float(state.night_playtime_seconds.get(p, 0.0)) >= 900
+            ]
+            if night_cands:
+                night_cands.sort(key=lambda t: t[0], reverse=True)
+                nsec, pname, uid = night_cands[0]
+                desired["night_owl"].add(uid)
+                reasons["night_owl"] = f"{pname} · {format_duration(nsec)} de madrugada"
+
+        coin_cands = [
+            (int(val), str(uid))
+            for uid, val in state.coins.items()
+            if str(uid).isdigit() and int(val) > 1000
+        ]
+        if coin_cands:
+            coin_cands.sort(key=lambda t: t[0], reverse=True)
+            cval, uid = coin_cands[0]
+            desired["richest_bettor"].add(uid)
+            reasons["richest_bettor"] = f"{cval:,} monedas virtuales"
+
+        ch_cands = [
+            (int(pts), str(uid))
+            for uid, pts in state.challenge_points.items()
+            if str(uid).isdigit() and int(pts) >= 1
+        ]
+        if ch_cands:
+            ch_cands.sort(key=lambda t: t[0], reverse=True)
+            pts, uid = ch_cands[0]
+            desired["challenge_king"].add(uid)
+            reasons["challenge_king"] = f"{pts} punto(s) de retos"
+
+        # v9 Voted Roles (/votar-rol)
+        for vdef in VOTED_ROLES:
+            vk = vdef["key"]
+            holder = state.voted_role_holders.get(vk)
+            if holder and str(holder).isdigit():
+                desired[vk].add(str(holder))
+
         return desired, reasons
 
     async def sync_auto_roles(
@@ -1339,6 +1456,10 @@ class TerrariaBot(discord.Client):
             changes_made = 0
             blocked_roles: list[str] = []
 
+            known_uids = {str(u) for u in state.player_links.values() if str(u).isdigit()}
+            known_uids |= {str(u) for u in state.player_classes.keys() if str(u).isdigit()}
+            known_uids |= {str(u) for u in state.voted_role_holders.values() if str(u).isdigit()}
+
             for rdef in AUTO_ROLES_CATALOG:
                 rk = rdef["key"]
                 rname = rdef["name"]
@@ -1362,7 +1483,7 @@ class TerrariaBot(discord.Client):
                             colour=discord.Colour(int(rdef["color"])),
                             hoist=bool(rdef.get("hoist", False)),
                             mentionable=False,
-                            reason="Terraria Bot v8: roles automáticos",
+                            reason="Terraria Bot v9: roles automáticos",
                         )
                         state.role_ids[rk] = role.id
                         state.stats_dirty = True
@@ -1378,15 +1499,19 @@ class TerrariaBot(discord.Client):
                     blocked_roles.append(rname)
                     continue
 
-                to_add = new_uids - prev_uids
-                to_rem = prev_uids - new_uids
+                if create_missing:
+                    to_add = set(new_uids)
+                    to_rem = (prev_uids | known_uids) - new_uids
+                else:
+                    to_add = new_uids - prev_uids
+                    to_rem = prev_uids - new_uids
                 final_uids = set(prev_uids)
 
                 for uid in to_rem:
                     try:
                         member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
                         if role in member.roles:
-                            await member.remove_roles(role, reason="Terraria Bot v8: actualización de roles")
+                            await member.remove_roles(role, reason="Terraria Bot v9: actualización de roles")
                             changes_made += 1
                         final_uids.discard(uid)
                     except discord.NotFound:
@@ -1398,7 +1523,7 @@ class TerrariaBot(discord.Client):
                     try:
                         member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
                         if role not in member.roles:
-                            await member.add_roles(role, reason="Terraria Bot v8: actualización de roles")
+                            await member.add_roles(role, reason="Terraria Bot v9: actualización de roles")
                             changes_made += 1
                         final_uids.add(uid)
                     except discord.NotFound:
@@ -1625,7 +1750,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v8.1",
+                "version": "v9",
             }
         )
 
@@ -1654,6 +1779,7 @@ class TerrariaBot(discord.Client):
             state.session_started_at = datetime.now(timezone.utc)
             state.session_players.clear()
             state.session_deaths = 0
+            state.first_blood_player = None
             state.session_bosses.clear()
             state.session_events.clear()
             state.active_boss = None
@@ -1762,6 +1888,8 @@ class TerrariaBot(discord.Client):
             state.deaths[player] = state.deaths.get(player, 0) + 1
             state.last_death[player] = es_msg[:120]
             state.session_deaths += 1
+            if state.first_blood_player is None:
+                state.first_blood_player = player
             state.bump_weekly_death(player)
             joined = state.player_joined_at.get(player)
             if joined is not None:
@@ -2701,30 +2829,39 @@ class CraftTrackerView(discord.ui.View):
             sel_owned.callback = self._on_toggle_owned
             self.add_item(sel_owned)
 
-        # Row 1: Drill-down sub-recipes select
+        # Row 1: Drill-down sub-recipes AND drop lookup for ALL ingredients
         craft_low = {n.lower() for n in self.craftable_names}
         sub_opts: list[discord.SelectOption] = []
         seen_sub: set[str] = set()
         for ing in ingredients:
             en = ing["name"]
-            if en.lower() not in craft_low or en.lower() in seen_sub:
+            if en.lower() in seen_sub:
                 continue
             seen_sub.add(en.lower())
             iid = ing.get("id")
             lbl = item_label(iid) if iid is not None else translate_en_item_name(en, ITEM_NAMES)
-            sub_opts.append(
-                discord.SelectOption(
-                    label=f"Ver receta: {lbl}"[:95],
-                    value=en[:100],
-                    description="Ver pasos para fabricar",
+            if en.lower() in craft_low:
+                sub_opts.append(
+                    discord.SelectOption(
+                        label=f"🔨 Receta: {lbl}"[:95],
+                        value=f"sub:{en[:90]}",
+                        description="Abrir sub-receta visual paso a paso",
+                    )
                 )
-            )
+            else:
+                sub_opts.append(
+                    discord.SelectOption(
+                        label=f"🎯 Conseguir: {lbl}"[:95],
+                        value=f"drop:{en[:90]}",
+                        description="Ver qué jefe/enemigo/cofre lo suelta (Modo Maestro)",
+                    )
+                )
             if len(sub_opts) >= 25:
                 break
 
         if sub_opts:
             sel_sub = discord.ui.Select(
-                placeholder="🔍 Ver sub-receta paso a paso (Wiki en vivo)",
+                placeholder="🔍 Ver receta o dónde conseguir cada pieza",
                 min_values=1,
                 max_values=1,
                 options=sub_opts,
@@ -2789,6 +2926,7 @@ class CraftTrackerView(discord.ui.View):
         await interaction.response.defer()
         selected_ids = {int(v) for v in (interaction.data or {}).get("values", []) if str(v).isdigit()}
         uid = str(self.owner_id)
+        prev_len = len(state.user_craft_owned.get(uid, []))
         current = set(state.user_craft_owned.get(uid, []))
         current.difference_update(self.selectable_ids)
         current.update(selected_ids)
@@ -2798,6 +2936,8 @@ class CraftTrackerView(discord.ui.View):
         embed, file = await _build_craft_embed_and_file(self)
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
         asyncio.create_task(bot.save_stats_to_github())
+        if interaction.guild and (len(current) >= 10 or (prev_len >= 10 > len(current))):
+            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=False))
 
     async def _navigate_to(self, interaction: discord.Interaction, item_en: str, push: bool) -> None:
         new_recs = await fetch_wiki_recipes(bot.http_session, item_en)
@@ -2819,13 +2959,23 @@ class CraftTrackerView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
     async def _on_pick_subrecipe(self, interaction: discord.Interaction) -> None:
+        vals = (interaction.data or {}).get("values", [])
+        if not vals:
+            await interaction.response.defer()
+            return
+        raw_val = str(vals[0])
+        if raw_val.startswith("drop:"):
+            item_en = raw_val[5:].strip()
+            await interaction.response.defer(thinking=True, ephemeral=True)
+            embed, view = await build_drops_embed_and_view(item_en)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            return
+
         if not await self._ensure_owner(interaction):
             return
         await interaction.response.defer()
-        vals = (interaction.data or {}).get("values", [])
-        if not vals:
-            return
-        await self._navigate_to(interaction, str(vals[0]), push=True)
+        item_en = raw_val[4:].strip() if raw_val.startswith("sub:") else raw_val
+        await self._navigate_to(interaction, item_en, push=True)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_owner(interaction):
@@ -3043,6 +3193,14 @@ async def build_boss_prep_response(boss_key: str) -> tuple[discord.Embed, discor
         value="\n".join(pot_lines)[:1024] if pot_lines else "—",
         inline=False,
     )
+    if state.player_classes:
+        cls_parts = []
+        for uid, ckey in sorted(state.player_classes.items(), key=lambda x: x[1]):
+            cm = CLASS_META.get(ckey)
+            if cm:
+                cls_parts.append(f"{cm['emoji']} <@{uid}>")
+        if cls_parts:
+            embed.add_field(name="🎭 Clases del equipo", value=" · ".join(cls_parts)[:1024], inline=False)
     embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · /preparar-jefe")
 
     wiki_page = guide.get("wiki_page") or ""
@@ -3397,19 +3555,14 @@ async def cmd_materiales(interaction: discord.Interaction, item: str) -> None:
 
 
 # --- 6. /donde ---
-@bot.tree.command(
-    name="donde",
-    description="Busca qué enemigo, jefe o bolsa suelta un ítem y su % en Modo Maestro (sin spoilers)",
-)
-@app_commands.describe(item="Nombre del ítem en español o inglés")
-@app_commands.autocomplete(item=crafteo_autocomplete)
-async def cmd_donde(interaction: discord.Interaction, item: str) -> None:
-    await interaction.response.defer(thinking=True)
-    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
-    if not resolved:
-        await interaction.followup.send(f"❌ No reconocí **`{item}`** en el índice de Terraria.")
-        return
-    item_id_res, item_en = resolved
+async def build_drops_embed_and_view(
+    item_en: str, item_id_res: Optional[int] = None
+) -> tuple[discord.Embed, discord.ui.View]:
+    if item_id_res is None:
+        resolved = resolve_item_name_en(item_en, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+        if resolved:
+            item_id_res = resolved[0]
+            item_en = resolved[1]
     item_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
     drops = await fetch_wiki_drops(bot.http_session, item_en)
 
@@ -3424,34 +3577,58 @@ async def cmd_donde(interaction: discord.Interaction, item: str) -> None:
     )
 
     if not drops:
-        await interaction.followup.send(
-            f"ℹ️ No encontré drops registrados para **`{item_es}`** en la Wiki.\n"
-            "Puede ser un ítem **crafteable** (`/crafteo`), de tienda de NPC o pesca.",
-            view=view,
+        embed = discord.Embed(
+            title=f"🎯 Dónde conseguir: {item_es}",
+            description=(
+                f"ℹ️ No encontré drops registrados para **`{item_es}`** en la Wiki.\n"
+                "Puede ser un ítem **crafteable** (`/crafteo`), de tienda de NPC, cofre especial o pesca."
+            ),
+            color=0x95A5A6,
         )
-        return
+    else:
+        lines: list[str] = []
+        for d in drops[:20]:
+            icon = "👾" if d.get("is_npc") else "🎁"
+            qty_txt = f" ×{d['quantity']}" if d.get("quantity") and d["quantity"] != "1" else ""
+            lines.append(f"{icon} **{d['source_es']}**{qty_txt} — `{d['rate']}`")
+        if len(drops) > 20:
+            lines.append(f"_...y {len(drops) - 20} fuente(s) más en la Wiki._")
 
-    lines: list[str] = []
-    for d in drops[:20]:
-        icon = "👾" if d.get("is_npc") else "🎁"
-        qty_txt = f" ×{d['quantity']}" if d.get("quantity") and d["quantity"] != "1" else ""
-        lines.append(f"{icon} **{d['source_es']}**{qty_txt} — `{d['rate']}`")
-    if len(drops) > 20:
-        lines.append(f"_...y {len(drops) - 20} fuente(s) más en la Wiki._")
+        mode_note = (
+            "Probabilidades para **Modo Maestro** (Wiki oficial)"
+            if drops[0].get("master_only")
+            else "Datos de la Wiki oficial"
+        )
+        embed = discord.Embed(
+            title=f"🎯 Dónde conseguir: {item_es}",
+            description="\n".join(lines)[:4000],
+            color=0x9B59B6,
+        )
+        embed.set_footer(text=f"{mode_note} · No lee cofres del mapa (cero spoilers)")
 
-    mode_note = "Probabilidades para **Modo Maestro** (Wiki oficial)" if drops[0].get("master_only") else "Datos de la Wiki oficial"
-    embed = discord.Embed(
-        title=f"🎯 Dónde conseguir: {item_es}",
-        description="\n".join(lines)[:4000],
-        color=0x9B59B6,
-    )
     if item_id_res:
         fname = get_item_sprite_filename(int(item_id_res))
         if fname:
             resolved_urls = await resolve_wiki_image_urls(bot.http_session, [fname])
             if fname in resolved_urls:
                 embed.set_thumbnail(url=resolved_urls[fname])
-    embed.set_footer(text=f"{mode_note} · No lee cofres del mapa (cero spoilers)")
+    return embed, view
+
+
+@bot.tree.command(
+    name="donde",
+    description="Busca qué enemigo, jefe o bolsa suelta un ítem y su % en Modo Maestro (sin spoilers)",
+)
+@app_commands.describe(item="Nombre del ítem en español o inglés")
+@app_commands.autocomplete(item=crafteo_autocomplete)
+async def cmd_donde(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer(thinking=True)
+    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    if not resolved:
+        await interaction.followup.send(f"❌ No reconocí **`{item}`** en el índice de Terraria.")
+        return
+    item_id_res, item_en = resolved
+    embed, view = await build_drops_embed_and_view(item_en, item_id_res)
     await interaction.followup.send(embed=embed, view=view)
 
 
@@ -3947,6 +4124,7 @@ def build_roles_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     live_lines: list[str] = []
     class_lines: list[str] = []
     mile_lines: list[str] = []
+    voted_lines: list[str] = []
 
     for rdef in AUTO_ROLES_CATALOG:
         holders = state.role_holders_multi.get(rdef["key"]) or []
@@ -3959,11 +4137,13 @@ def build_roles_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             live_lines.append(line)
         elif cat == "class":
             class_lines.append(line)
+        elif cat == "voted":
+            voted_lines.append(line)
         else:
             mile_lines.append(line)
 
     embed = discord.Embed(
-        title="👑 Roles Automáticos e Interactivos (17)",
+        title=f"👑 Roles Automáticos e Interactivos ({len(AUTO_ROLES_CATALOG)})",
         description=f"**Estado:** {status_txt} · {perm_txt}\n**Vinculados:** {len(state.player_links)} jugador(es)",
         color=0xF1C40F if state.roles_enabled else 0x95A5A6,
     )
@@ -3971,6 +4151,7 @@ def build_roles_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     embed.add_field(name="🟢 Estado en vivo", value="\n".join(live_lines)[:1024], inline=False)
     embed.add_field(name="🎭 Clases interactivas (`/clase`)", value="\n".join(class_lines)[:1024], inline=False)
     embed.add_field(name="⭐ Hitos permanentes", value="\n".join(mile_lines)[:1024], inline=False)
+    embed.add_field(name="🗳️ Roles por votación (`/votar-rol`)", value="\n".join(voted_lines)[:1024], inline=False)
     embed.set_footer(text="Pon el rol Terraria cuevi por encima de estos roles en Ajustes del servidor → Roles.")
     return embed
 
@@ -4008,12 +4189,988 @@ class RolesDashboardView(discord.ui.View):
 
 @bot.tree.command(
     name="roles",
-    description="Panel de los 17 roles automáticos: coronas de muertes, estado en vivo, clases e hitos",
+    description="Panel de los 24 roles automáticos: coronas, estado en vivo, clases, hitos y votación",
 )
 async def cmd_roles(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(
         embed=build_roles_embed(interaction.guild), view=RolesDashboardView()
     )
+
+
+# ============================================================================
+# v9 COMMANDS: /shimmer, /apuesta, /reto, /comparar, /reforja, /pesca,
+#              /sortear, /poster, /votar-rol
+# ============================================================================
+
+# --- 1. /shimmer ---
+def build_shimmer_embed(owner_id: int, owner_name: str, section: str) -> discord.Embed:
+    if section == "transmutaciones":
+        embed = discord.Embed(
+            title="🔮 Fulgor (Shimmer) — Transmutaciones clave",
+            description=SHIMMER_TRANSMUTATIONS_TEXT,
+            color=0xC084FC,
+        )
+        embed.set_footer(text="Usa los botones abajo para cambiar de pestaña · /shimmer")
+        return embed
+    if section == "ubicacion":
+        embed = discord.Embed(
+            title="🔮 Fulgor (Shimmer) — Cómo encontrar el Éter",
+            description=SHIMMER_LOCATION_TEXT,
+            color=0xA855F7,
+        )
+        embed.set_footer(text="Sin spoilers del mapa: siempre está del lado de la Jungla · /shimmer")
+        return embed
+
+    owned = set(state.user_shimmer_owned.get(str(owner_id), []))
+    lines: list[str] = []
+    for u in SHIMMER_UPGRADES:
+        mark = "✅" if int(u["id"]) in owned else "⬜"
+        lines.append(f"{mark} **{u['name']}** — {u['effect']}\n   _{u['how']}_")
+    done_cnt = sum(1 for u in SHIMMER_UPGRADES if int(u["id"]) in owned)
+    embed = discord.Embed(
+        title=f"✨ Mejoras permanentes del Fulgor ({done_cnt}/{len(SHIMMER_UPGRADES)})",
+        description=f"👤 **Checklist de:** {owner_name}\n\n" + "\n".join(lines),
+        color=0x57F287 if done_cnt == len(SHIMMER_UPGRADES) else 0xC084FC,
+    )
+    embed.set_footer(text="Guardado por persona en bot-state · /shimmer")
+    return embed
+
+
+class ShimmerView(discord.ui.View):
+    def __init__(self, owner_id: int, owner_name: str, section: str = "mejoras") -> None:
+        super().__init__(timeout=900)
+        self.owner_id = owner_id
+        self.owner_name = owner_name
+        self.section = section
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        owned = set(state.user_shimmer_owned.get(str(self.owner_id), []))
+        if self.section == "mejoras":
+            opts = [
+                discord.SelectOption(
+                    label=u["name"][:95],
+                    value=str(u["id"]),
+                    description=u["effect"][:95],
+                    default=(int(u["id"]) in owned),
+                )
+                for u in SHIMMER_UPGRADES
+            ]
+            sel = discord.ui.Select(
+                placeholder="✅ Marca las mejoras que ya tomaste",
+                min_values=0,
+                max_values=len(opts),
+                options=opts,
+                row=0,
+            )
+            sel.callback = self._on_toggle
+            self.add_item(sel)
+
+        for key, lbl, em in (
+            ("mejoras", "Mejoras", "✨"),
+            ("transmutaciones", "Transmutaciones", "🔄"),
+            ("ubicacion", "Ubicación", "📍"),
+        ):
+            btn = discord.ui.Button(
+                label=lbl,
+                emoji=em,
+                style=discord.ButtonStyle.primary if self.section == key else discord.ButtonStyle.secondary,
+                row=1,
+            )
+            btn.callback = self._make_tab_cb(key)
+            self.add_item(btn)
+
+    def _make_tab_cb(self, sec: str):
+        async def _cb(interaction: discord.Interaction) -> None:
+            self.section = sec
+            self._build()
+            await interaction.response.edit_message(
+                embed=build_shimmer_embed(self.owner_id, self.owner_name, self.section),
+                view=self,
+            )
+        return _cb
+
+    async def _on_toggle(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                f"🔒 Esta lista es de **{self.owner_name}**. Usa `/shimmer` para abrir tu propia lista.",
+                ephemeral=True,
+            )
+            return
+        selected = {int(v) for v in (interaction.data or {}).get("values", []) if str(v).isdigit()}
+        state.user_shimmer_owned[str(self.owner_id)] = sorted(selected)
+        state.stats_dirty = True
+        self._build()
+        await interaction.response.edit_message(
+            embed=build_shimmer_embed(self.owner_id, self.owner_name, self.section),
+            view=self,
+        )
+        asyncio.create_task(bot.save_stats_to_github())
+
+
+@bot.tree.command(
+    name="shimmer",
+    description="Guía y checklist personal de las 10 mejoras permanentes del Fulgor (Shimmer) y transmutaciones",
+)
+@app_commands.describe(seccion="Sección inicial")
+@app_commands.choices(
+    seccion=[
+        app_commands.Choice(name="✨ Mejoras permanentes", value="mejoras"),
+        app_commands.Choice(name="🔄 Transmutaciones clave", value="transmutaciones"),
+        app_commands.Choice(name="📍 Cómo hallar el Éter", value="ubicacion"),
+    ]
+)
+async def cmd_shimmer(
+    interaction: discord.Interaction, seccion: Optional[app_commands.Choice[str]] = None
+) -> None:
+    sec = seccion.value if seccion else "mejoras"
+    view = ShimmerView(interaction.user.id, interaction.user.display_name, sec)
+    await interaction.response.send_message(
+        embed=build_shimmer_embed(interaction.user.id, interaction.user.display_name, sec),
+        view=view,
+    )
+
+
+# --- 2. /apuesta ---
+def build_bet_embed() -> discord.Embed:
+    bet = state.active_bet
+    if not bet:
+        # Show leaderboard
+        top = sorted(state.coins.items(), key=lambda x: x[1], reverse=True)[:10]
+        lines = [f"**{i}.** <@{uid}> — **`{bal:,}`** 🪙" for i, (uid, bal) in enumerate(top, 1)]
+        embed = discord.Embed(
+            title="💰 Apuestas del Grupo (sin apuesta activa)",
+            description="\n".join(lines) if lines else "Todos empiezan con **1,000 🪙** virtuales.\nUsa `/apuesta` con un preset o pregunta para abrir una ronda.",
+            color=0xF1C40F,
+        )
+        embed.set_footer(text="Quien tenga más monedas (>1,000) lleva el rol 💰 Magnate de la Base")
+        return embed
+
+    status = "🟢 Abierta" if bet.get("open", True) else "🔒 Cerrada (esperando resultado)"
+    options = bet.get("options") or []
+    wagers = bet.get("wagers") or {}
+    pot = sum(int(w.get("amount", 0)) for w in wagers.values())
+    lines = []
+    for idx, opt in enumerate(options):
+        o_wagers = [f"<@{u}> ({int(w['amount']):,}🪙)" for u, w in wagers.items() if int(w.get("option", -1)) == idx]
+        o_sum = sum(int(w["amount"]) for w in wagers.values() if int(w.get("option", -1)) == idx)
+        lines.append(f"**{idx + 1}. {opt}** — Pozo: `{o_sum:,}` 🪙 ({len(o_wagers)} apuesta(s))\n   " + (", ".join(o_wagers[:8]) if o_wagers else "_nadie todavía_"))
+
+    embed = discord.Embed(
+        title=f"🎯 Apuesta: {bet.get('question', 'Ronda')}",
+        description=f"**Estado:** {status} · **Pozo total:** **`{pot:,}` 🪙**\n\n" + "\n\n".join(lines),
+        color=0x57F287 if bet.get("open", True) else 0xFEE75C,
+    )
+    embed.set_footer(text="Elige tu monto arriba y pulsa una opción. Monedas 100% virtuales.")
+    return embed
+
+
+class BetView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=1800)
+        self.user_amounts: dict[str, int] = {}
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        bet = state.active_bet
+        if not bet:
+            return
+        if bet.get("open", True):
+            amt_sel = discord.ui.Select(
+                placeholder="🪙 Elige cuánto apostar (por defecto: 100)",
+                options=[
+                    discord.SelectOption(label="100 monedas", value="100"),
+                    discord.SelectOption(label="250 monedas", value="250"),
+                    discord.SelectOption(label="500 monedas", value="500"),
+                    discord.SelectOption(label="¡TODO! (All-in)", value="-1"),
+                ],
+                row=0,
+            )
+            amt_sel.callback = self._on_amount
+            self.add_item(amt_sel)
+
+            for idx, opt in enumerate((bet.get("options") or [])[:4]):
+                btn = discord.ui.Button(
+                    label=f"{idx + 1}. {opt[:32]}",
+                    style=discord.ButtonStyle.primary,
+                    row=1,
+                )
+                btn.callback = self._make_bet_cb(idx)
+                self.add_item(btn)
+
+            btn_close = discord.ui.Button(label="Cerrar", emoji="🔒", style=discord.ButtonStyle.secondary, row=2)
+            btn_close.callback = self._on_close
+            self.add_item(btn_close)
+
+        btn_res = discord.ui.Button(label="Resolver", emoji="🏆", style=discord.ButtonStyle.success, row=2)
+        btn_res.callback = self._on_resolve_menu
+        self.add_item(btn_res)
+
+        btn_top = discord.ui.Button(label="Top Monedas", emoji="💰", style=discord.ButtonStyle.secondary, row=2)
+        btn_top.callback = self._on_top
+        self.add_item(btn_top)
+
+        btn_cancel = discord.ui.Button(label="Cancelar", emoji="❌", style=discord.ButtonStyle.danger, row=2)
+        btn_cancel.callback = self._on_cancel
+        self.add_item(btn_cancel)
+
+    async def _on_amount(self, interaction: discord.Interaction) -> None:
+        vals = (interaction.data or {}).get("values", [])
+        if vals:
+            self.user_amounts[str(interaction.user.id)] = int(vals[0])
+        bal = state.get_coins(interaction.user.id)
+        if bal <= 0:
+            state.coins[str(interaction.user.id)] = 200
+            bal = 200
+            state.stats_dirty = True
+            asyncio.create_task(bot.save_stats_to_github())
+            note = " (recarga gratis de 200 🪙 aplicada)"
+        else:
+            note = ""
+        chosen = self.user_amounts.get(str(interaction.user.id), 100)
+        lbl = "TODO tu saldo" if chosen == -1 else f"{chosen:,} 🪙"
+        await interaction.response.send_message(
+            f"🪙 Monto seleccionado: **{lbl}** (tu saldo actual: **{bal:,} 🪙**){note}. Ahora pulsa tu opción.",
+            ephemeral=True,
+        )
+
+    def _make_bet_cb(self, opt_idx: int):
+        async def _cb(interaction: discord.Interaction) -> None:
+            bet = state.active_bet
+            if not bet or not bet.get("open", True):
+                await interaction.response.send_message("🔒 Las apuestas ya están cerradas.", ephemeral=True)
+                return
+            uid = str(interaction.user.id)
+            wagers = bet.setdefault("wagers", {})
+            bal = state.get_coins(uid)
+            # Refund previous wager by same user before placing new one
+            if uid in wagers:
+                bal += int(wagers[uid].get("amount", 0))
+            if bal <= 0:
+                bal = 200
+            req = self.user_amounts.get(uid, 100)
+            stake = bal if req == -1 else min(bal, max(1, req))
+            state.coins[uid] = bal - stake
+            wagers[uid] = {"option": opt_idx, "amount": stake}
+            state.stats_dirty = True
+            await interaction.response.edit_message(embed=build_bet_embed(), view=self)
+            asyncio.create_task(bot.save_stats_to_github())
+        return _cb
+
+    async def _on_close(self, interaction: discord.Interaction) -> None:
+        if state.active_bet:
+            state.active_bet["open"] = False
+            state.stats_dirty = True
+            self._build()
+            await interaction.response.edit_message(embed=build_bet_embed(), view=self)
+            asyncio.create_task(bot.save_stats_to_github())
+        else:
+            await interaction.response.defer()
+
+    async def _on_resolve_menu(self, interaction: discord.Interaction) -> None:
+        bet = state.active_bet
+        if not bet:
+            await interaction.response.send_message("No hay apuesta activa.", ephemeral=True)
+            return
+        options = bet.get("options") or []
+        v = discord.ui.View(timeout=120)
+        sel = discord.ui.Select(
+            placeholder="🏆 Elige la opción ganadora",
+            options=[discord.SelectOption(label=opt[:95], value=str(i)) for i, opt in enumerate(options)],
+        )
+
+        async def _pick_winner(si: discord.Interaction) -> None:
+            if not state.active_bet:
+                await si.response.send_message("Esta apuesta ya fue cerrada.", ephemeral=True)
+                return
+            win_idx = int((si.data or {}).get("values", ["0"])[0])
+            win_label = (state.active_bet.get("options") or ["?"])[win_idx]
+            wagers = state.active_bet.get("wagers") or {}
+            pot = sum(int(w["amount"]) for w in wagers.values())
+            winners = {u: int(w["amount"]) for u, w in wagers.items() if int(w.get("option", -1)) == win_idx}
+            win_total = sum(winners.values())
+            payout_lines: list[str] = []
+            if winners and win_total > 0:
+                for u, stk in winners.items():
+                    payout = max(stk, round(pot * (stk / win_total)))
+                    state.coins[u] = state.get_coins(u) + payout
+                    payout_lines.append(f"• <@{u}> ganó **`{payout:,}` 🪙** *(apostó {stk:,})*")
+            else:
+                # Refund everyone if nobody picked the winning option
+                for u, w in wagers.items():
+                    state.coins[u] = state.get_coins(u) + int(w["amount"])
+                payout_lines.append("Nadie acertó — se reembolsaron todas las apuestas.")
+            q = state.active_bet.get("question", "")
+            state.active_bet = None
+            state.stats_dirty = True
+            await si.response.send_message(
+                embed=discord.Embed(
+                    title=f"🏆 Apuesta resuelta: {win_label}",
+                    description=f"**Pregunta:** {q}\n**Pozo:** `{pot:,}` 🪙\n\n" + "\n".join(payout_lines),
+                    color=0x57F287,
+                )
+            )
+            asyncio.create_task(bot.save_stats_to_github())
+            if si.guild:
+                asyncio.create_task(bot.sync_auto_roles(si.guild, announce=True))
+
+        sel.callback = _pick_winner
+        v.add_item(sel)
+        await interaction.response.send_message("Selecciona el resultado real:", view=v, ephemeral=True)
+
+    async def _on_top(self, interaction: discord.Interaction) -> None:
+        top = sorted(state.coins.items(), key=lambda x: x[1], reverse=True)[:10]
+        lines = [f"**{i}.** <@{u}> — **`{b:,}` 🪙**" for i, (u, b) in enumerate(top, 1)]
+        await interaction.response.send_message(
+            embed=discord.Embed(
+                title="💰 Top Monedas Virtuales",
+                description="\n".join(lines) if lines else "Todos empiezan con **1,000 🪙** al apostar.",
+                color=0xF1C40F,
+            ),
+            ephemeral=True,
+        )
+
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        if state.active_bet:
+            for u, w in (state.active_bet.get("wagers") or {}).items():
+                state.coins[u] = state.get_coins(u) + int(w.get("amount", 0))
+            state.active_bet = None
+            state.stats_dirty = True
+            await interaction.response.edit_message(
+                embed=discord.Embed(description="❌ Apuesta cancelada. Todas las monedas fueron reembolsadas.", color=0xED4245),
+                view=None,
+            )
+            asyncio.create_task(bot.save_stats_to_github())
+        else:
+            await interaction.response.defer()
+
+
+@bot.tree.command(
+    name="apuesta",
+    description="Apuestas amistosas con monedas virtuales antes de jefes o eventos",
+)
+@app_commands.describe(
+    preset="Apuesta rápida predefinida",
+    pregunta="Pregunta personalizada",
+    opcion1="Opción 1",
+    opcion2="Opción 2",
+    opcion3="Opción 3 (opcional)",
+)
+@app_commands.choices(
+    preset=[
+        app_commands.Choice(name="¿Matamos al jefe al 1er intento?", value="primer_intento"),
+        app_commands.Choice(name="¿Quién muere primero?", value="primera_muerte"),
+        app_commands.Choice(name="¿Más de 5 muertes en la sesión?", value="mas_de_5"),
+    ]
+)
+async def cmd_apuesta(
+    interaction: discord.Interaction,
+    preset: Optional[app_commands.Choice[str]] = None,
+    pregunta: Optional[str] = None,
+    opcion1: Optional[str] = None,
+    opcion2: Optional[str] = None,
+    opcion3: Optional[str] = None,
+) -> None:
+    if preset is not None or (pregunta and opcion1 and opcion2):
+        if preset is not None:
+            if preset.value == "primer_intento":
+                q = f"¿Matamos a {state.next_boss_info()[1] or 'el jefe'} al primer intento?"
+                opts = ["Sí, lo tumbamos", "No, wipe total"]
+            elif preset.value == "primera_muerte":
+                q = "¿Quién muere primero en la próxima pelea?"
+                known = state.known_player_names()
+                opts = known[:3] if len(known) >= 2 else ["Equipo 1", "Equipo 2", "Nadie muere"]
+            else:
+                q = "¿Habrá más de 5 muertes en la próxima sesión?"
+                opts = ["5 o menos", "6 o más"]
+        else:
+            q = pregunta.strip()[:120]
+            opts = [o.strip()[:60] for o in (opcion1, opcion2, opcion3) if o and o.strip()]
+        # Refund prior active bet if replacing
+        if state.active_bet:
+            for u, w in (state.active_bet.get("wagers") or {}).items():
+                state.coins[u] = state.get_coins(u) + int(w.get("amount", 0))
+        state.active_bet = {
+            "question": q,
+            "options": opts,
+            "open": True,
+            "wagers": {},
+            "created_by": interaction.user.display_name,
+        }
+        state.stats_dirty = True
+        asyncio.create_task(bot.save_stats_to_github())
+
+    view = BetView()
+    await interaction.response.send_message(embed=build_bet_embed(), view=view if state.active_bet else discord.utils.MISSING)
+
+
+# --- 3. /reto ---
+def _pick_random_challenge(difficulty: Optional[int] = None) -> dict:
+    stage_key, _ = get_world_stage(state.progress)
+    is_hm = stage_key in ("early_hm", "post_mechs", "post_plantera", "post_golem", "endgame")
+    allowed_stage = "hm" if is_hm else "pre"
+    pool = [c for c in CHALLENGE_POOL if c["stage"] in ("any", allowed_stage)]
+    if difficulty in (1, 2, 3):
+        sub = [c for c in pool if int(c["points"]) == difficulty]
+        if sub:
+            pool = sub
+    chosen = secrets.choice(pool or CHALLENGE_POOL)
+    return {
+        "text": chosen["text"],
+        "points": int(chosen["points"]),
+        "stage": chosen["stage"],
+        "done_by": "",
+    }
+
+
+def build_challenge_embed() -> discord.Embed:
+    ch = state.active_challenge
+    if not ch:
+        return discord.Embed(
+            title="🎲 Ruleta de Retos",
+            description="Pulsa **🎲 Otro reto** para sacar un desafío de Modo Maestro.",
+            color=0xE67E22,
+        )
+    pts = int(ch.get("points", 1))
+    stars = "⭐" * pts
+    st_txt = f"✅ Completado por **{ch['done_by']}**" if ch.get("done_by") else "⬜ Pendiente"
+    embed = discord.Embed(
+        title=f"🎲 Reto de Sesión ({stars} · {pts} pt)",
+        description=f"{ch['text']}\n\n**Estado:** {st_txt}",
+        color=0x57F287 if ch.get("done_by") else 0xE67E22,
+    )
+    embed.set_footer(text="El líder de puntos gana el rol 🎲 Rey de los Retos · /reto")
+    return embed
+
+
+class ChallengeView(discord.ui.View):
+    def __init__(self, difficulty: Optional[int] = None) -> None:
+        super().__init__(timeout=900)
+        self.difficulty = difficulty
+
+    @discord.ui.button(label="Otro reto", emoji="🎲", style=discord.ButtonStyle.primary, row=0)
+    async def btn_roll(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        state.active_challenge = _pick_random_challenge(self.difficulty)
+        state.stats_dirty = True
+        await interaction.response.edit_message(embed=build_challenge_embed(), view=self)
+        asyncio.create_task(bot.save_stats_to_github())
+
+    @discord.ui.button(label="¡Cumplido!", emoji="✅", style=discord.ButtonStyle.success, row=0)
+    async def btn_done(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        ch = state.active_challenge
+        if not ch:
+            await interaction.response.send_message("Tira un reto primero.", ephemeral=True)
+            return
+        if ch.get("done_by"):
+            await interaction.response.send_message("Este reto ya fue reclamado. Tira otro con 🎲.", ephemeral=True)
+            return
+        pts = int(ch.get("points", 1))
+        uid = str(interaction.user.id)
+        ch["done_by"] = interaction.user.display_name
+        state.challenge_points[uid] = int(state.challenge_points.get(uid, 0)) + pts
+        state.stats_dirty = True
+        await interaction.response.edit_message(embed=build_challenge_embed(), view=self)
+        asyncio.create_task(bot.save_stats_to_github())
+        if interaction.guild:
+            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=True))
+
+    @discord.ui.button(label="Ranking", emoji="🏆", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_rank(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        top = sorted(state.challenge_points.items(), key=lambda x: x[1], reverse=True)[:10]
+        lines = [f"**{i}.** <@{u}> — **`{p}` pt(s)**" for i, (u, p) in enumerate(top, 1)]
+        await interaction.response.send_message(
+            embed=discord.Embed(
+                title="🏆 Ranking de Retos",
+                description="\n".join(lines) if lines else "Todavía nadie completa un reto.",
+                color=0xE67E22,
+            ),
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(
+    name="reto",
+    description="Ruleta de retos divertidos de Modo Maestro para ganar puntos y el rol Rey de los Retos",
+)
+@app_commands.describe(dificultad="Nivel del reto (opcional)")
+@app_commands.choices(
+    dificultad=[
+        app_commands.Choice(name="⭐ Fácil (1 pt)", value=1),
+        app_commands.Choice(name="⭐⭐ Media (2 pts)", value=2),
+        app_commands.Choice(name="⭐⭐⭐ Difícil (3 pts)", value=3),
+    ]
+)
+async def cmd_reto(
+    interaction: discord.Interaction, dificultad: Optional[app_commands.Choice[int]] = None
+) -> None:
+    diff_val = dificultad.value if dificultad else None
+    if diff_val is not None or not state.active_challenge or state.active_challenge.get("done_by"):
+        state.active_challenge = _pick_random_challenge(diff_val)
+        state.stats_dirty = True
+        asyncio.create_task(bot.save_stats_to_github())
+    await interaction.response.send_message(embed=build_challenge_embed(), view=ChallengeView(diff_val))
+
+
+# --- 4. /comparar ---
+@bot.tree.command(
+    name="comparar",
+    description="Compara 2 armas o armaduras lado a lado en español (daño, velocidad, defensa, rareza)",
+)
+@app_commands.describe(item1="Primer ítem", item2="Segundo ítem")
+@app_commands.autocomplete(item1=crafteo_autocomplete, item2=crafteo_autocomplete)
+async def cmd_comparar(interaction: discord.Interaction, item1: str, item2: str) -> None:
+    await interaction.response.defer(thinking=True)
+    r1 = resolve_item_name_en(item1, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    r2 = resolve_item_name_en(item2, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    if not r1 or not r2:
+        miss = item1 if not r1 else item2
+        await interaction.followup.send(f"❌ No reconocí **`{miss}`** en el índice de Terraria.")
+        return
+    id1, en1 = r1
+    id2, en2 = r2
+    es1 = item_label(id1) if id1 else translate_en_item_name(en1, ITEM_NAMES)
+    es2 = item_label(id2) if id2 else translate_en_item_name(en2, ITEM_NAMES)
+
+    stats = await fetch_wiki_item_stats(bot.http_session, [en1, en2])
+    s1 = stats.get(en1.lower())
+    s2 = stats.get(en2.lower())
+    if not s1 or not s2:
+        await interaction.followup.send(
+            f"⚠️ No encontré estadísticas comparables en la Wiki para **`{es1 if not s1 else es2}`**."
+        )
+        return
+
+    def _cmp_row(label: str, v1: float, v2: float, suffix: str = "", lower_better: bool = False) -> Optional[str]:
+        if v1 == 0 and v2 == 0:
+            return None
+        def _fmt(v: float) -> str:
+            return f"{int(v) if v == int(v) else round(v, 1)}{suffix}"
+        if v1 == v2:
+            return f"**{label}:** {_fmt(v1)}  ⚖️  {_fmt(v2)}"
+        w1 = (v1 < v2) if lower_better else (v1 > v2)
+        return f"**{label}:** {'🟢 ' if w1 else ''}{_fmt(v1)}  vs  {'🟢 ' if not w1 else ''}{_fmt(v2)}"
+
+    rows = [
+        f"**Tipo:** {s1['damagetype_es']}  vs  {s2['damagetype_es']}" if (s1['damagetype_es'] != "—" or s2['damagetype_es'] != "—") else None,
+        _cmp_row("Daño", s1["damage"], s2["damage"]),
+        _cmp_row("Defensa", s1["defense"], s2["defense"]),
+        _cmp_row("Velocidad (menor = más rápido)", s1["usetime"], s2["usetime"], lower_better=True),
+        _cmp_row("Crítico", s1["critical"], s2["critical"], "%"),
+        _cmp_row("Empuje", s1["knockback"], s2["knockback"]),
+        _cmp_row("Maná", s1["mana"], s2["mana"], lower_better=True),
+        _cmp_row("Poder pico", s1["pick"], s2["pick"], "%"),
+        _cmp_row("Poder hacha", s1["axe"], s2["axe"], "%"),
+        _cmp_row("Poder martillo", s1["hammer"], s2["hammer"], "%"),
+        _cmp_row("Velocidad proyectil", s1["velocity"], s2["velocity"]),
+        (f"**Auto-ataque:** {'✅ Sí' if s1['autoswing'] else 'No'}  vs  {'✅ Sí' if s2['autoswing'] else 'No'}"
+         if (s1["damage"] > 0 or s2["damage"] > 0) else None),
+        f"**Rareza:** {s1['rare_es']}  vs  {s2['rare_es']}",
+        f"**Venta:** {s1['sell_es']}  vs  {s2['sell_es']}",
+    ]
+    body = "\n".join(r for r in rows if r)
+    embed = discord.Embed(
+        title=f"⚖️ {es1}  vs  {es2}",
+        description=body[:4000],
+        color=0x3498DB,
+    )
+    if s1.get("tooltip"):
+        embed.add_field(name=f"ℹ️ {es1}", value=s1["tooltip"][:300], inline=True)
+    if s2.get("tooltip"):
+        embed.add_field(name=f"ℹ️ {es2}", value=s2["tooltip"][:300], inline=True)
+    if id1:
+        fn = get_item_sprite_filename(int(id1))
+        if fn:
+            urls = await resolve_wiki_image_urls(bot.http_session, [fn])
+            if fn in urls:
+                embed.set_thumbnail(url=urls[fn])
+    embed.set_footer(text="Datos en vivo de terraria.wiki.gg · 🟢 indica mejor estadística")
+    await interaction.followup.send(embed=embed)
+
+
+# --- 5. /reforja ---
+def build_reforge_embed(cat_key: str) -> discord.Embed:
+    info = REFORGE_GUIDES.get(cat_key, REFORGE_GUIDES["accesorios"])
+    return discord.Embed(
+        title=info["title"],
+        description=info["body"],
+        color=0xE67E22,
+    ).set_footer(text="Usa el menú de abajo para cambiar de categoría · /reforja")
+
+
+class ReforgeView(discord.ui.View):
+    def __init__(self, current: str = "accesorios") -> None:
+        super().__init__(timeout=600)
+        sel = discord.ui.Select(
+            placeholder="🔨 Elige qué quieres reforjar",
+            options=[
+                discord.SelectOption(label=v["title"][:95], value=k, default=(k == current))
+                for k, v in REFORGE_GUIDES.items()
+            ],
+        )
+        sel.callback = self._on_sel
+        self.add_item(sel)
+
+    async def _on_sel(self, interaction: discord.Interaction) -> None:
+        vals = (interaction.data or {}).get("values", [])
+        k = str(vals[0]) if vals else "accesorios"
+        await interaction.response.edit_message(embed=build_reforge_embed(k), view=ReforgeView(k))
+
+
+@bot.tree.command(
+    name="reforja",
+    description="Mejores reforjas en español por clase/herramienta y cómo ahorrar platino en Modo Maestro",
+)
+@app_commands.describe(categoria="Categoría inicial")
+@app_commands.choices(
+    categoria=[app_commands.Choice(name=v["title"], value=k) for k, v in REFORGE_GUIDES.items()]
+)
+async def cmd_reforja(
+    interaction: discord.Interaction, categoria: Optional[app_commands.Choice[str]] = None
+) -> None:
+    ck = categoria.value if categoria else "accesorios"
+    await interaction.response.send_message(embed=build_reforge_embed(ck), view=ReforgeView(ck))
+
+
+# --- 6. /pesca ---
+def build_fishing_embed(
+    tema: str, base_totals: dict[int, int], filter_desc: str, chest_cnt: int
+) -> discord.Embed:
+    if tema == "cajas":
+        info = FISHING_GUIDES["cajas"]
+        return discord.Embed(title=info["title"], description=info["body"], color=0x3498DB).set_footer(
+            text="Usa los botones para ver peces de poción o reglas · /pesca"
+        )
+    if tema == "reglas":
+        info = FISHING_GUIDES["reglas"]
+        return discord.Embed(title=info["title"], description=info["body"], color=0x1ABC9C).set_footer(
+            text="Usa los botones para ver peces de poción o cajas · /pesca"
+        )
+    lines = []
+    for f in FISHING_POTION_FISH:
+        qty = base_totals.get(int(f["id"]), 0)
+        mark = "✅" if qty > 0 else "⬜"
+        lines.append(f"{mark} **{f['name']}** (`{qty}×` en base) — {f['biome']}\n   _Para: {f['potion']}_")
+    embed = discord.Embed(
+        title="🎣 Peces clave de pociones (cruzados con tu base)",
+        description="\n".join(lines)[:4000],
+        color=0x3498DB,
+    )
+    embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · /pesca")
+    return embed
+
+
+class FishingView(discord.ui.View):
+    def __init__(self, tema: str, base_totals: dict[int, int], filter_desc: str, chest_cnt: int) -> None:
+        super().__init__(timeout=600)
+        self.tema = tema
+        self.base_totals = base_totals
+        self.filter_desc = filter_desc
+        self.chest_cnt = chest_cnt
+
+    @discord.ui.button(label="Peces", emoji="🐟", style=discord.ButtonStyle.primary, row=0)
+    async def btn_fish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.tema = "peces"
+        await interaction.response.edit_message(
+            embed=build_fishing_embed(self.tema, self.base_totals, self.filter_desc, self.chest_cnt), view=self
+        )
+
+    @discord.ui.button(label="Cajas", emoji="🎁", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_crates(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.tema = "cajas"
+        await interaction.response.edit_message(
+            embed=build_fishing_embed(self.tema, self.base_totals, self.filter_desc, self.chest_cnt), view=self
+        )
+
+    @discord.ui.button(label="Reglas y cebos", emoji="📏", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_rules(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.tema = "reglas"
+        await interaction.response.edit_message(
+            embed=build_fishing_embed(self.tema, self.base_totals, self.filter_desc, self.chest_cnt), view=self
+        )
+
+    @discord.ui.button(label="Cofres", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_ref(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer()
+        self.base_totals, self.filter_desc, self.chest_cnt = await _load_base_totals_for_world(state.world_name)
+        await interaction.edit_original_response(
+            embed=build_fishing_embed(self.tema, self.base_totals, self.filter_desc, self.chest_cnt), view=self
+        )
+
+
+@bot.tree.command(
+    name="pesca",
+    description="Guía de pesca: peces clave de pociones (en tu base), cajas de bioma y reglas",
+)
+@app_commands.describe(tema="Tema inicial")
+@app_commands.choices(
+    tema=[
+        app_commands.Choice(name="🐟 Peces de poción", value="peces"),
+        app_commands.Choice(name="🎁 Cajas de pesca", value="cajas"),
+        app_commands.Choice(name="📏 Reglas y cebos", value="reglas"),
+    ]
+)
+async def cmd_pesca(
+    interaction: discord.Interaction, tema: Optional[app_commands.Choice[str]] = None
+) -> None:
+    await interaction.response.defer(thinking=True)
+    t = tema.value if tema else "peces"
+    bt, fd, cc = await _load_base_totals_for_world(state.world_name)
+    await interaction.followup.send(
+        embed=build_fishing_embed(t, bt, fd, cc),
+        view=FishingView(t, bt, fd, cc),
+    )
+
+
+# --- 7. /sortear ---
+class RaffleView(discord.ui.View):
+    def __init__(self, item_label_txt: str, creator_id: int, thumb_url: Optional[str] = None) -> None:
+        super().__init__(timeout=1800)
+        self.item_label_txt = item_label_txt
+        self.creator_id = creator_id
+        self.thumb_url = thumb_url
+        self.entries: list[str] = []
+
+    def _embed(self, winner_uid: Optional[str] = None, cancelled: bool = False) -> discord.Embed:
+        if cancelled:
+            em = discord.Embed(title=f"🎁 Sorteo cancelado: {self.item_label_txt}", color=0xED4245)
+        elif winner_uid:
+            em = discord.Embed(
+                title=f"🎉 ¡Ganador de {self.item_label_txt}!",
+                description=f"🏆 **<@{winner_uid}>** se lleva **`{self.item_label_txt}`** *(entre {len(self.entries)} participante(s))*!",
+                color=0x57F287,
+            )
+        else:
+            plist = ", ".join(f"<@{u}>" for u in self.entries) if self.entries else "_Nadie se ha apuntado todavía._"
+            em = discord.Embed(
+                title=f"🎁 Rifa justa: {self.item_label_txt}",
+                description=f"Pulsa **✋ Participar / Salir** para entrar al sorteo.\n\n**Participantes ({len(self.entries)}):** {plist}",
+                color=0x9B59B6,
+            )
+        if self.thumb_url:
+            em.set_thumbnail(url=self.thumb_url)
+        return em
+
+    @discord.ui.button(label="Participar / Salir", emoji="✋", style=discord.ButtonStyle.primary, row=0)
+    async def btn_join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        uid = str(interaction.user.id)
+        if uid in self.entries:
+            self.entries.remove(uid)
+        else:
+            self.entries.append(uid)
+        await interaction.response.edit_message(embed=self._embed(), view=self)
+
+    @discord.ui.button(label="Sortear ganador", emoji="🎲", style=discord.ButtonStyle.success, row=0)
+    async def btn_draw(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not self.entries:
+            await interaction.response.send_message("Nadie se ha apuntado todavía.", ephemeral=True)
+            return
+        winner = secrets.choice(self.entries)
+        await interaction.response.edit_message(embed=self._embed(winner_uid=winner), view=None)
+
+    @discord.ui.button(label="Cancelar", emoji="❌", style=discord.ButtonStyle.danger, row=0)
+    async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(embed=self._embed(cancelled=True), view=None)
+
+
+@bot.tree.command(
+    name="sortear",
+    description="Rifa justa con botones para repartir un ítem raro sin peleas",
+)
+@app_commands.describe(item="Ítem que se va a sortear")
+@app_commands.autocomplete(item=crafteo_autocomplete)
+async def cmd_sortear(interaction: discord.Interaction, item: str) -> None:
+    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    disp = item.strip()[:80]
+    thumb: Optional[str] = None
+    if resolved:
+        iid, en = resolved
+        disp = item_label(iid) if iid else translate_en_item_name(en, ITEM_NAMES)
+        if iid:
+            fn = get_item_sprite_filename(int(iid))
+            if fn:
+                urls = await resolve_wiki_image_urls(bot.http_session, [fn])
+                thumb = urls.get(fn)
+    view = RaffleView(disp, interaction.user.id, thumb)
+    await interaction.response.send_message(embed=view._embed(), view=view)
+
+
+# --- 8. /poster ---
+@bot.tree.command(
+    name="poster",
+    description="Genera un póster visual PNG del progreso del grupo hacia Moon Lord con sprites de jefes",
+)
+async def cmd_poster(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True)
+    is_crimson = "carm" in (state.progress.get("evil") or "").lower()
+    bosses_state = state.progress.get("bosses") or {}
+
+    boss_entries: list[tuple[str, str, bool]] = []
+    icon_candidates: list[str] = []
+    key_to_files: dict[str, tuple[str, str]] = {}
+    for bkey, blabel, _ in BOSS_ORDER:
+        ok = bool(bosses_state.get(bkey))
+        g = get_boss_guide(bkey, is_crimson=is_crimson)
+        wp = g.get("wiki_page") or ""
+        boss_entries.append((bkey, g["title"].split(" ", 1)[-1] if " " in g["title"] else blabel, ok))
+        map_fn = f"Map Icon {wp}.png"
+        sp_fn = f"{wp}.png"
+        key_to_files[bkey] = (map_fn, sp_fn)
+        icon_candidates.extend([map_fn, sp_fn])
+
+    resolved = await resolve_wiki_image_urls(bot.http_session, icon_candidates)
+    sem = asyncio.Semaphore(6)
+    boss_sprites: dict[str, bytes] = {}
+
+    async def _dl(bk: str, f_map: str, f_sp: str) -> None:
+        url = resolved.get(f_map) or resolved.get(f_sp)
+        fn = f_map if f_map in resolved else f_sp
+        if not url:
+            return
+        async with sem:
+            raw = await fetch_sprite_bytes(bot.http_session, url, cache_key=f"boss:{fn}")
+            if raw:
+                boss_sprites[bk] = raw
+
+    await asyncio.gather(*(_dl(bk, fm, fs) for bk, (fm, fs) in key_to_files.items()))
+
+    total_deaths = sum(state.deaths.values())
+    all_pt_keys = set(state.playtime_seconds) | set(state.player_joined_at)
+    total_secs = sum(state.current_playtime(p) for p in all_pt_keys)
+    npcs_rescued = sum(1 for v in (state.progress.get("npcs") or {}).values() if v)
+
+    top_deaths_txt = "—"
+    if state.deaths:
+        p, d = max(state.deaths.items(), key=lambda x: x[1])
+        top_deaths_txt = f"{p} ({d})"
+    top_hours_txt = "—"
+    if all_pt_keys:
+        pt_list = [(state.current_playtime(p), p) for p in all_pt_keys]
+        secs, p = max(pt_list, key=lambda x: x[0])
+        top_hours_txt = f"{p} ({format_duration(secs)})"
+    best_streak_txt = "—"
+    all_st = set(state.best_streak_seconds) | set(state.player_alive_since)
+    if all_st:
+        st_list = [(max(state.best_streak_seconds.get(p, 0.0), state.current_streak(p)), p) for p in all_st]
+        secs, p = max(st_list, key=lambda x: x[0])
+        if secs > 0:
+            best_streak_txt = f"{p} ({format_duration(secs)})"
+
+    png = await asyncio.to_thread(
+        render_campaign_poster_png,
+        state.world_display_name or state.world_name,
+        f"{state.world_name}.wld",
+        state.difficulty_label(),
+        state.size_label(),
+        bool(state.progress.get("hardmode")),
+        state.progress.get("evil") or "—",
+        state.progress.get("seed") or "—",
+        state.progress.get("ores") or [],
+        boss_entries,
+        boss_sprites,
+        total_deaths,
+        format_duration(total_secs),
+        npcs_rescued,
+        top_deaths_txt,
+        top_hours_txt,
+        best_streak_txt,
+    )
+    await interaction.followup.send(
+        content=f"🖼️ **Póster de campaña — {state.world_display_name or state.world_name}**",
+        file=discord.File(io.BytesIO(png), filename=f"poster_{state.world_name}.png"),
+    )
+
+
+# --- 9. /votar-rol ---
+class RoleVoteView(discord.ui.View):
+    def __init__(self, role_def: dict) -> None:
+        super().__init__(timeout=900)
+        self.role_def = role_def
+        self.votes: dict[str, str] = {}  # voter_uid -> target_uid
+
+        u_sel = discord.ui.UserSelect(
+            placeholder="🗳️ Elige a quién darle este rol",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        u_sel.callback = self._on_vote
+        self.add_item(u_sel)
+
+        btn_end = discord.ui.Button(
+            label="Cerrar y asignar rol",
+            emoji="🏁",
+            style=discord.ButtonStyle.success,
+            row=1,
+        )
+        btn_end.callback = self._on_finish
+        self.add_item(btn_end)
+
+    def _tally_embed(self, winner_uid: Optional[str] = None) -> discord.Embed:
+        counts: dict[str, int] = {}
+        for target in self.votes.values():
+            counts[target] = counts.get(target, 0) + 1
+        lines = [
+            f"• <@{t}> — **{c} voto(s)**"
+            for t, c in sorted(counts.items(), key=lambda x: x[1], reverse=True)
+        ]
+        if winner_uid:
+            return discord.Embed(
+                title=f"🏁 ¡Ganador de {self.role_def['name']}!",
+                description=f"👑 **<@{winner_uid}>** ganó la votación con **{counts.get(winner_uid, 0)} voto(s)**.\n\n" + "\n".join(lines),
+                color=int(self.role_def["color"]),
+            )
+        return discord.Embed(
+            title=f"🗳️ Votación de rol: {self.role_def['name']}",
+            description=(
+                f"Elige a un amigo en el menú de abajo para votar ({len(self.votes)} voto(s)).\n\n"
+                + ("\n".join(lines) if lines else "_Sin votos todavía._")
+            ),
+            color=int(self.role_def["color"]),
+        )
+
+    async def _on_vote(self, interaction: discord.Interaction) -> None:
+        vals = (interaction.data or {}).get("values", [])
+        if not vals:
+            await interaction.response.defer()
+            return
+        self.votes[str(interaction.user.id)] = str(vals[0])
+        await interaction.response.edit_message(embed=self._tally_embed(), view=self)
+
+    async def _on_finish(self, interaction: discord.Interaction) -> None:
+        if not self.votes:
+            await interaction.response.send_message("Nadie ha votado todavía.", ephemeral=True)
+            return
+        counts: dict[str, int] = {}
+        for target in self.votes.values():
+            counts[target] = counts.get(target, 0) + 1
+        max_v = max(counts.values())
+        tied = [u for u, c in counts.items() if c == max_v]
+        winner = secrets.choice(tied)
+        state.voted_role_holders[self.role_def["key"]] = winner
+        state.stats_dirty = True
+        await interaction.response.edit_message(embed=self._tally_embed(winner_uid=winner), view=None)
+        asyncio.create_task(bot.save_stats_to_github())
+        if interaction.guild:
+            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=False, create_missing=False))
+
+
+@bot.tree.command(
+    name="votar-rol",
+    description="Abre una votación para dar un rol divertido automático (ej. El que Siempre se Pierde)",
+)
+@app_commands.describe(rol="Qué rol quieren votar")
+@app_commands.choices(
+    rol=[app_commands.Choice(name=r["name"][:100], value=r["key"]) for r in VOTED_ROLES]
+)
+async def cmd_votar_rol(
+    interaction: discord.Interaction, rol: Optional[app_commands.Choice[str]] = None
+) -> None:
+    rkey = rol.value if rol else VOTED_ROLES[0]["key"]
+    rdef = ROLE_BY_KEY.get(rkey, VOTED_ROLES[0])
+    view = RoleVoteView(rdef)
+    await interaction.response.send_message(embed=view._tally_embed(), view=view)
 
 
 if __name__ == "__main__":
