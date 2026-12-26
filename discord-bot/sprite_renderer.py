@@ -610,6 +610,16 @@ def _clean_wiki_item_name(raw: str) -> str:
     return cleaned
 
 
+_UNCRAFT_SUFFIXES = (" wall", " platform", " fence", " shelf", " beam")
+
+
+def _is_uncraft_recipe(ings: list[dict]) -> bool:
+    if not ings or len(ings) != 1:
+        return False
+    nm = (ings[0].get("name") or "").strip().lower()
+    return nm.endswith(_UNCRAFT_SUFFIXES)
+
+
 async def fetch_wiki_recipes(
     session: Optional[aiohttp.ClientSession], item_name_en: str
 ) -> list[dict]:
@@ -692,6 +702,7 @@ async def fetch_wiki_recipes(
             }
         )
 
+    recipes.sort(key=lambda r: 1 if _is_uncraft_recipe(r.get("ingredients") or []) else 0)
     _RECIPE_CACHE[key] = recipes
     _HAS_RECIPE_CACHE[key] = bool(recipes)
     return recipes
@@ -701,13 +712,20 @@ async def check_which_have_recipes(
     session: Optional[aiohttp.ClientSession], names: list[str]
 ) -> set[str]:
     """Batch checks which ingredient names have their own crafting recipe on terraria.wiki.gg."""
+    _load_index()
     craftable: set[str] = set()
     to_query: list[str] = []
     seen: set[str] = set()
     for nm in names:
         clean = nm.strip()
         low = clean.lower()
-        if not clean or low.startswith("any ") or low in seen:
+        if (
+            not clean
+            or low.startswith("any ")
+            or low.endswith(" ore")
+            or low in _STOP_LEAF_ITEMS
+            or low in seen
+        ):
             continue
         seen.add(low)
         if low in _HAS_RECIPE_CACHE:
@@ -981,7 +999,7 @@ def render_craft_card_png(
     station_es = translate_station(station)
     draw.text(
         (hx + hs + 12, hy + 25),
-        f"Estación: {station_es}"[:58],
+        f"Se fabrica en: {station_es}"[:58],
         font=sub_font,
         fill=(195, 208, 240, 255),
     )
@@ -1350,6 +1368,9 @@ def _pick_best_recipe(
             score += 10
         elif (not is_crimson) and has_crim:
             score -= 10
+        # Strongly penalize reverse wall/platform uncrafting recipes
+        if _is_uncraft_recipe(ings):
+            score -= 50
         # Slight penalty for generic 'Any ' groups if an exact version exists
         if any(i["name"].lower().startswith("any ") for i in ings):
             score -= 1
@@ -1366,14 +1387,16 @@ async def compute_total_base_materials(
     is_crimson: bool = False,
     max_depth: int = 6,
 ) -> dict:
-    """Recursively expands Cargo Recipes into consolidated base materials."""
+    """Recursively expands Cargo Recipes (including bars) into consolidated base materials and bottom-up station steps."""
     _load_index()
     clean_target = item_name_en.strip()
     target_id = _NAME_TO_ID.get(clean_target.lower())
     totals: dict[str, dict] = {}
     steps: list[str] = []
     seen_steps: set[str] = set()
-    budget = [35]
+    step_map: dict[str, dict] = {}
+    step_order: list[str] = []
+    budget = [60]
     truncated = [False]
 
     def _add_leaf(name_en: str, iid: Optional[int], qty: int) -> None:
@@ -1386,7 +1409,7 @@ async def compute_total_base_materials(
         low = name_en.strip().lower()
         if low.startswith("any "):
             return True
-        if low.endswith(" bar"):
+        if low.endswith(" ore"):
             return True
         if low in _STOP_LEAF_ITEMS:
             return True
@@ -1420,18 +1443,45 @@ async def compute_total_base_materials(
         amt = max(1, int(rec.get("amount") or 1))
         batches = math.ceil(max(1, needed_qty) / amt)
         res_name = rec.get("result") or name_en
-        if res_name.lower() not in seen_steps and depth > 0:
-            seen_steps.add(res_name.lower())
+        res_low = res_name.strip().lower()
+        res_id = rec.get("result_id") or iid
+        station_en = rec.get("station") or "By Hand"
+
+        if res_low not in seen_steps and depth > 0:
+            seen_steps.add(res_low)
             steps.append(res_name)
 
-        next_path = path | {low, res_name.lower()}
+        next_path = path | {low, res_low}
+        scaled_ings: list[tuple[str, Optional[int], int]] = []
         for ing in rec.get("ingredients") or []:
             ing_name = ing["name"]
             ing_id = ing.get("id")
             if ing_id is None:
                 ing_id = _NAME_TO_ID.get(ing_name.lower())
             ing_qty = max(1, int(ing.get("qty") or 1)) * batches
+            scaled_ings.append((ing_name, ing_id, ing_qty))
             await _expand(ing_name, ing_id, ing_qty, depth + 1, next_path)
+
+        # Post-order (bottom-up) merge into plan steps
+        produced_qty = amt * batches
+        if res_low not in step_map:
+            step_map[res_low] = {
+                "result_en": res_name,
+                "result_id": res_id,
+                "qty": produced_qty,
+                "station_en": station_en,
+                "station_es": translate_station(station_en),
+                "ingredients": {},
+            }
+            step_order.append(res_low)
+        else:
+            step_map[res_low]["qty"] += produced_qty
+        ing_bucket = step_map[res_low]["ingredients"]
+        for ing_name, ing_id, ing_qty in scaled_ings:
+            ing_low = ing_name.strip().lower()
+            if ing_low not in ing_bucket:
+                ing_bucket[ing_low] = {"name_en": ing_name, "id": ing_id, "qty": 0}
+            ing_bucket[ing_low]["qty"] += ing_qty
 
     await _expand(clean_target, target_id, 1, 0, frozenset())
 
@@ -1439,11 +1489,34 @@ async def compute_total_base_materials(
         totals.values(),
         key=lambda m: (-int(m["qty"]), m["name_en"].lower()),
     )
+    plan_steps: list[dict] = []
+    stations_es: list[str] = []
+    seen_stations: set[str] = set()
+    for sk in step_order:
+        st_raw = step_map[sk]
+        st_ings = list(st_raw["ingredients"].values())
+        st_label = st_raw["station_es"]
+        if st_label and st_label.lower() not in seen_stations:
+            seen_stations.add(st_label.lower())
+            stations_es.append(st_label)
+        plan_steps.append(
+            {
+                "result_en": st_raw["result_en"],
+                "result_id": st_raw["result_id"],
+                "qty": int(st_raw["qty"]),
+                "station_en": st_raw["station_en"],
+                "station_es": st_label,
+                "ingredients": st_ings,
+            }
+        )
+
     return {
         "target_en": clean_target,
         "target_id": target_id,
         "materials": materials,
         "steps": steps,
+        "plan_steps": plan_steps,
+        "stations_es": stations_es,
         "truncated": truncated[0],
     }
 

@@ -728,7 +728,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v9.3).")
+        log.info("Slash commands sincronizados (v9.4).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -1893,7 +1893,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v9.3",
+                "version": "v9.4",
             }
         )
 
@@ -2931,6 +2931,136 @@ async def _load_base_totals_for_world(world_file: str) -> tuple[dict[int, int], 
     return totals, filter_desc, len(chests)
 
 
+def _cap_field_lines(lines: list[str], limit: int = 960, more_fmt: str = "…y {n} más") -> str:
+    """Joins lines without exceeding Discord's 1024-char field limit."""
+    if not lines:
+        return "—"
+    out: list[str] = []
+    cur = 0
+    for idx, ln in enumerate(lines):
+        add_len = len(ln) + (1 if out else 0)
+        rem = len(lines) - idx
+        reserve = len(more_fmt.format(n=rem)) + 2 if rem > 1 else 0
+        if out and cur + add_len + reserve > limit:
+            out.append(more_fmt.format(n=rem))
+            break
+        if len(ln) > limit:
+            out.append(ln[: limit - 1] + "…")
+            break
+        out.append(ln)
+        cur += add_len
+    return "\n".join(out)[:1024]
+
+
+def _format_plan_step_line(
+    step: dict, base_totals: dict[int, int], idx: Optional[int] = None
+) -> str:
+    res_iid = step.get("result_id")
+    res_lbl = item_label(int(res_iid)) if res_iid else translate_en_item_name(step["result_en"], ITEM_NAMES)
+    qty = int(step.get("qty", 1))
+    ing_parts: list[str] = []
+    for i in step.get("ingredients") or []:
+        i_id = i.get("id")
+        i_lbl = item_label(int(i_id)) if i_id is not None else translate_en_item_name(i["name_en"], ITEM_NAMES)
+        ing_parts.append(f"{int(i['qty'])}× {i_lbl}")
+    have_int = base_totals.get(int(res_iid), 0) if res_iid else 0
+    have_tag = f" · tienes {have_int} en base" if have_int > 0 else ""
+    prefix = f"{idx}. " if idx is not None else "• "
+    return f"{prefix}**{qty}× {res_lbl}** ← {' + '.join(ing_parts)} *(en **{step['station_es']}**{have_tag})*"
+
+
+async def build_materials_embed(
+    item_en: str,
+    item_id_res: Optional[int],
+    user_id: int,
+    base_totals: Optional[dict[int, int]] = None,
+    filter_desc: str = "",
+    chest_cnt: int = 0,
+) -> tuple[Optional[discord.Embed], Optional[str]]:
+    is_crimson = "carm" in (state.progress.get("evil") or "").lower()
+    result = await compute_total_base_materials(bot.http_session, item_en, is_crimson=is_crimson)
+    mats = result.get("materials") or []
+    plan_steps = result.get("plan_steps") or []
+    stations_es = result.get("stations_es") or []
+    title_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
+
+    if not mats:
+        return None, f"ℹ️ No encontré recetas para **`{title_es}`**."
+    if len(mats) == 1 and mats[0]["name_en"].lower() == item_en.lower():
+        return (
+            None,
+            f"ℹ️ **`{title_es}`** no se fabrica en mesa (se obtiene explorando o como botín). Prueba **`/donde`**.",
+        )
+
+    if base_totals is None:
+        base_totals, filter_desc, chest_cnt = await _load_base_totals_for_world(state.world_name)
+    owned = set(state.user_craft_owned.get(str(user_id), []))
+
+    ready_lines: list[str] = []
+    miss_lines: list[str] = []
+    for m in mats:
+        iid = m.get("id")
+        qty = int(m["qty"])
+        lbl = item_label(int(iid)) if iid is not None else translate_en_item_name(m["name_en"], ITEM_NAMES)
+        have_base = base_totals.get(int(iid), 0) if iid is not None else 0
+        is_owned = iid is not None and int(iid) in owned
+        if is_owned or have_base >= qty:
+            tag = " *(tuyo)*" if is_owned and have_base < qty else f" (`{have_base}/{qty}`)"
+            ready_lines.append(f"✅ **{qty}× {lbl}**{tag}")
+        elif have_base > 0:
+            miss_lines.append(f"🟡 **{qty - have_base}× {lbl}** *(tienes {have_base}/{qty} en base)*")
+        else:
+            miss_lines.append(f"⬜ **{qty}× {lbl}**")
+
+    desc_parts = []
+    if stations_es:
+        desc_parts.append("🛠️ **Estaciones necesarias:** " + " → ".join(f"**{s}**" for s in stations_es))
+    desc_parts.append(
+        f"📋 **Pasos de crafteo:** {len(plan_steps)} · **Materiales base:** {len(mats)} "
+        f"(✅ **{len(ready_lines)}** listos · ⬜ **{len(miss_lines)}** faltan)"
+    )
+    if result.get("truncated"):
+        desc_parts.append("⚠️ *Árbol muy grande: algunos sub-crafteos se dejaron agrupados.*")
+
+    embed = discord.Embed(
+        title=f"🧮 Materiales y estaciones: {title_es}",
+        description="\n".join(desc_parts),
+        color=0x57F287 if not miss_lines else 0xF1C40F,
+    )
+    if plan_steps:
+        step_lines = [
+            _format_plan_step_line(s, base_totals, idx=i)
+            for i, s in enumerate(plan_steps, start=1)
+        ]
+        embed.add_field(
+            name="📋 Paso a paso (dónde se fabrica cada pieza)",
+            value=_cap_field_lines(step_lines, limit=1000, more_fmt="…y {n} paso(s) más"),
+            inline=False,
+        )
+    if miss_lines:
+        embed.add_field(
+            name=f"📦 Materiales base que faltan ({len(miss_lines)})",
+            value=_cap_field_lines(miss_lines, limit=1000, more_fmt="…y {n} material(es) más"),
+            inline=False,
+        )
+    if ready_lines:
+        embed.add_field(
+            name=f"✅ Ya tienes ({len(ready_lines)})",
+            value=_cap_field_lines(ready_lines, limit=1000, more_fmt="…y {n} material(es) más"),
+            inline=False,
+        )
+    if item_id_res:
+        fname = get_item_sprite_filename(int(item_id_res))
+        if fname:
+            resolved_urls = await resolve_wiki_image_urls(bot.http_session, [fname])
+            if fname in resolved_urls:
+                embed.set_thumbnail(url=resolved_urls[fname])
+    embed.set_footer(
+        text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · Variante: {'Carmesí' if is_crimson else 'Corrupción'}"
+    )
+    return embed, None
+
+
 async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord.Embed, discord.File]:
     rec = view.recipes[view.recipe_idx]
     res_name = rec["result"]
@@ -2976,7 +3106,7 @@ async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord
     crumb = " › ".join(translate_en_item_name(h, ITEM_NAMES) for h in view.history[-4:])
     desc_lines = [
         f"👤 **Progreso de:** {view.owner_name} · **{ready}/{len(ingredients)}** piezas listas",
-        f"🔨 **Estación:** `{station_es}`",
+        f"🔨 **Dónde se fabrica:** **{station_es}**",
     ]
     if len(view.history) > 1:
         desc_lines.append(f"🧭 **Ruta:** `{crumb}`")
@@ -2988,6 +3118,53 @@ async def _build_craft_embed_and_file(view: "CraftTrackerView") -> tuple[discord
         description="\n".join(desc_lines),
         color=0x57F287 if (ingredients and ready == len(ingredients)) else 0xF1C40F,
     )
+
+    try:
+        is_crimson = "carm" in (state.progress.get("evil") or "").lower()
+        mat_res = await compute_total_base_materials(bot.http_session, res_name, is_crimson=is_crimson)
+        plan_steps = mat_res.get("plan_steps") or []
+        sub_steps = [s for s in plan_steps if s["result_en"].lower() != res_name.lower()]
+        if sub_steps:
+            step_lines = [_format_plan_step_line(s, view.base_totals) for s in sub_steps[:6]]
+            if len(sub_steps) > 6:
+                step_lines.append(f"…y {len(sub_steps) - 6} paso(s) más — pulsa **🧮 Materiales**")
+            embed.add_field(
+                name="🧱 Cómo fabricar las piezas (y dónde)",
+                value=_cap_field_lines(
+                    step_lines,
+                    limit=960,
+                    more_fmt="…y {n} paso(s) más — pulsa **🧮 Materiales**",
+                ),
+                inline=False,
+            )
+
+            stations_es = mat_res.get("stations_es") or []
+            raw_lines: list[str] = []
+            if stations_es:
+                raw_lines.append("🛠️ **Estaciones:** " + " → ".join(f"`{s}`" for s in stations_es))
+            for m in mat_res.get("materials") or []:
+                iid = m.get("id")
+                qty = int(m["qty"])
+                lbl = item_label(int(iid)) if iid is not None else translate_en_item_name(m["name_en"], ITEM_NAMES)
+                have_base = view.base_totals.get(int(iid), 0) if iid is not None else 0
+                if have_base >= qty:
+                    raw_lines.append(f"✅ **{qty}× {lbl}** *({have_base}/{qty})*")
+                elif have_base > 0:
+                    raw_lines.append(f"🟡 **{qty - have_base}× {lbl}** *({have_base}/{qty} en base)*")
+                else:
+                    raw_lines.append(f"⬜ **{qty}× {lbl}**")
+            embed.add_field(
+                name="📦 Total desde cero (estaciones y materiales base)",
+                value=_cap_field_lines(
+                    raw_lines,
+                    limit=960,
+                    more_fmt="…y {n} más — pulsa **🧮 Materiales**",
+                ),
+                inline=False,
+            )
+    except Exception as exc:
+        log.debug("No se pudo expandir sub-recetas para %s: %s", res_name, exc)
+
     embed.set_image(url="attachment://craft.png")
     embed.set_footer(
         text=f"Base: {view.chest_count} cofre(s) ({view.filter_desc}) · Recetas en vivo de la Wiki oficial en español"
@@ -3111,45 +3288,59 @@ class CraftTrackerView(discord.ui.View):
             sel_sub.callback = self._on_pick_subrecipe
             self.add_item(sel_sub)
 
-        # Row 2: Action buttons (max 5)
+        # Row 2 (+ Row 3 if 6 buttons): Action buttons (max 5 per row)
+        action_btns: list[discord.ui.Button] = []
         if len(self.history) > 1:
             btn_back = discord.ui.Button(
-                label="Volver", emoji="⬅️", style=discord.ButtonStyle.secondary, row=2
+                label="Volver", emoji="⬅️", style=discord.ButtonStyle.secondary
             )
             btn_back.callback = self._on_back
-            self.add_item(btn_back)
+            action_btns.append(btn_back)
 
         if len(self.recipes) > 1:
             btn_alt = discord.ui.Button(
                 label=f"Otra receta ({self.recipe_idx + 1}/{len(self.recipes)})",
                 emoji="🔀",
                 style=discord.ButtonStyle.secondary,
-                row=2,
             )
             btn_alt.callback = self._on_next_recipe
-            self.add_item(btn_alt)
+            action_btns.append(btn_alt)
+
+        btn_mats = discord.ui.Button(
+            label="Materiales", emoji="🧮", style=discord.ButtonStyle.success
+        )
+        btn_mats.callback = self._on_show_materials
+        action_btns.append(btn_mats)
 
         btn_mine = discord.ui.Button(
-            label="Mi progreso", emoji="👤", style=discord.ButtonStyle.primary, row=2
+            label="Mi progreso", emoji="👤", style=discord.ButtonStyle.primary
         )
         btn_mine.callback = self._on_fork_mine
-        self.add_item(btn_mine)
+        action_btns.append(btn_mine)
 
         btn_refresh = discord.ui.Button(
-            label="Cofres", emoji="🔄", style=discord.ButtonStyle.secondary, row=2
+            label="Cofres", emoji="🔄", style=discord.ButtonStyle.secondary
         )
         btn_refresh.callback = self._on_refresh_chests
-        self.add_item(btn_refresh)
+        action_btns.append(btn_refresh)
 
-        self.add_item(
+        action_btns.append(
             discord.ui.Button(
                 label="Wiki",
                 emoji="📖",
                 style=discord.ButtonStyle.link,
                 url=wiki_page_url_es(rec["result"]),
-                row=2,
             )
         )
+
+        if len(action_btns) <= 5:
+            for b in action_btns:
+                b.row = 2
+                self.add_item(b)
+        else:
+            for idx_b, b in enumerate(action_btns):
+                b.row = 2 if idx_b < 4 else 3
+                self.add_item(b)
 
     async def _ensure_owner(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -3267,6 +3458,25 @@ class CraftTrackerView(discord.ui.View):
         self._rebuild_components()
         embed, file = await _build_craft_embed_and_file(self)
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    async def _on_show_materials(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        rec = self.recipes[self.recipe_idx]
+        embed, err = await build_materials_embed(
+            rec["result"],
+            rec.get("result_id"),
+            interaction.user.id,
+            base_totals=self.base_totals,
+            filter_desc=self.filter_desc,
+            chest_cnt=self.chest_count,
+        )
+        if err or embed is None:
+            await interaction.followup.send(
+                err or "ℹ️ No pude calcular el desglose de materiales para este ítem.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def crafteo_autocomplete(
@@ -3730,68 +3940,10 @@ async def cmd_materiales(interaction: discord.Interaction, item: str) -> None:
         )
         return
     item_id_res, item_en = resolved
-    is_crimson = "carm" in (state.progress.get("evil") or "").lower()
-    result = await compute_total_base_materials(bot.http_session, item_en, is_crimson=is_crimson)
-    mats = result["materials"]
-    if not mats:
-        await interaction.followup.send(f"ℹ️ No encontré recetas para **`{item_en}`**.")
+    embed, err = await build_materials_embed(item_en, item_id_res, interaction.user.id)
+    if err or embed is None:
+        await interaction.followup.send(err or f"ℹ️ No encontré recetas para **`{item_en}`**.")
         return
-    if len(mats) == 1 and mats[0]["name_en"].lower() == item_en.lower():
-        await interaction.followup.send(
-            f"ℹ️ **`{item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)}`** "
-            "no se fabrica en mesa (se obtiene explorando o como botín). Prueba **`/donde`**."
-        )
-        return
-
-    base_totals, filter_desc, chest_cnt = await _load_base_totals_for_world(state.world_name)
-    owned = set(state.user_craft_owned.get(str(interaction.user.id), []))
-
-    ready_lines: list[str] = []
-    miss_lines: list[str] = []
-    for m in mats:
-        iid = m.get("id")
-        qty = int(m["qty"])
-        lbl = item_label(int(iid)) if iid is not None else translate_en_item_name(m["name_en"], ITEM_NAMES)
-        have_base = base_totals.get(int(iid), 0) if iid is not None else 0
-        is_owned = iid is not None and int(iid) in owned
-        if is_owned or have_base >= qty:
-            tag = " *(tuyo)*" if is_owned and have_base < qty else f" (`{have_base}/{qty}`)"
-            ready_lines.append(f"✅ **{qty}× {lbl}**{tag}")
-        elif have_base > 0:
-            miss_lines.append(f"🟡 **{qty - have_base}× {lbl}** *(tienes {have_base}/{qty} en base)*")
-        else:
-            miss_lines.append(f"⬜ **{qty}× {lbl}**")
-
-    title_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
-    embed = discord.Embed(
-        title=f"🧮 Materiales totales: {title_es}",
-        description=(
-            f"**Pasos intermedios expandidos:** {len(result['steps'])}\n"
-            f"**Total materiales base:** {len(mats)} "
-            f"(✅ **{len(ready_lines)}** listos · ⬜ **{len(miss_lines)}** faltan)"
-            + ("\n⚠️ *Árbol muy grande: algunos sub-crafteos se dejaron agrupados.*" if result["truncated"] else "")
-        ),
-        color=0x57F287 if not miss_lines else 0xF1C40F,
-    )
-    if miss_lines:
-        embed.add_field(
-            name=f"📦 Faltan ({len(miss_lines)})",
-            value="\n".join(miss_lines)[:1024],
-            inline=False,
-        )
-    if ready_lines:
-        embed.add_field(
-            name=f"✅ Ya tienes ({len(ready_lines)})",
-            value="\n".join(ready_lines)[:1024],
-            inline=False,
-        )
-    if item_id_res:
-        fname = get_item_sprite_filename(int(item_id_res))
-        if fname:
-            resolved_urls = await resolve_wiki_image_urls(bot.http_session, [fname])
-            if fname in resolved_urls:
-                embed.set_thumbnail(url=resolved_urls[fname])
-    embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · Variante: {'Carmesí' if is_crimson else 'Corrupción'}")
     await interaction.followup.send(embed=embed)
 
 
