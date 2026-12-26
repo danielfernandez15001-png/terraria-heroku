@@ -163,6 +163,7 @@ log = logging.getLogger("terraria-bot")
 # --- Environment Variables (Heroku Config Vars) ---
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 DISCORD_CHANNEL_ID = int(os.environ.get("DISCORD_CHANNEL_ID", "0") or "0")
+DEFAULT_EXTRA_NOTICE_CHANNELS: list[int] = [1586238679809007707]
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "danielfernandez15001-png/terraria-heroku").strip()
 BACKUP_REPO = os.environ.get(
@@ -346,6 +347,9 @@ class ServerState:
         self.role_guild_id: Optional[int] = None
         self.role_ids: dict[str, int] = {}
         self.role_holders_multi: dict[str, list[str]] = {}
+        self.guild_role_ids: dict[str, dict[str, int]] = {}
+        self.guild_role_holders: dict[str, dict[str, list[str]]] = {}
+        self.extra_notice_channels: list[int] = list(DEFAULT_EXTRA_NOTICE_CHANNELS)
 
         # v9 persistent fields
         self.user_shimmer_owned: dict[str, list[int]] = {}
@@ -360,9 +364,10 @@ class ServerState:
         self.stats_sha: Optional[str] = None
         self.stats_dirty: bool = False
 
-        # Live Discord panel message reference
+        # Live Discord panel message references (legacy + per-guild)
         self.panel_channel_id: Optional[int] = None
         self.panel_message_id: Optional[int] = None
+        self.panels: dict[str, list[int]] = {}
 
         # Watchdog heartbeat & 5-minute chest diff snapshot
         self.last_heartbeat: Optional[datetime] = None
@@ -651,12 +656,14 @@ class ControlPanelView(discord.ui.View):
     @discord.ui.button(label="Refrescar", style=discord.ButtonStyle.secondary, emoji="🔄", custom_id="panel:status", row=0)
     async def btn_status(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if interaction.message is not None:
-            changed_ref = (
-                state.panel_channel_id != interaction.channel_id
-                or state.panel_message_id != interaction.message.id
-            )
-            state.panel_channel_id = interaction.channel_id
-            state.panel_message_id = interaction.message.id
+            gkey = str(interaction.guild_id or "dm")
+            cur_pair = state.panels.get(gkey)
+            new_pair = [interaction.channel_id, interaction.message.id]
+            changed_ref = (cur_pair != new_pair)
+            state.panels[gkey] = new_pair
+            if interaction.guild_id is None or state.panel_channel_id is None or state.panel_channel_id == interaction.channel_id:
+                state.panel_channel_id = interaction.channel_id
+                state.panel_message_id = interaction.message.id
             if changed_ref:
                 state.stats_dirty = True
                 asyncio.create_task(bot.save_stats_to_github())
@@ -703,7 +710,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v9).")
+        log.info("Slash commands sincronizados (v9.1).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -800,7 +807,7 @@ class TerrariaBot(discord.Client):
                         await self.sync_auto_roles(announce=True)
 
                 # Refresh panel every 1 minute (online OR offline)
-                if ticks % 2 == 0 and state.panel_message_id:
+                if ticks % 2 == 0 and (state.panels or state.panel_message_id):
                     await self.refresh_panel()
             except Exception as exc:
                 log.warning("Error en background_loop: %s", exc)
@@ -903,22 +910,70 @@ class TerrariaBot(discord.Client):
         except Exception as exc:
             log.warning("No se pudo actualizar presencia: %s", exc)
 
+    def get_notice_channel_ids(self) -> list[int]:
+        ids: list[int] = []
+        for cid in [DISCORD_CHANNEL_ID, *list(state.extra_notice_channels)]:
+            try:
+                val = int(cid)
+            except Exception:
+                continue
+            if val > 0 and val not in ids:
+                ids.append(val)
+        return ids
+
+    async def _resolve_text_channel(
+        self, channel_id: int
+    ) -> Optional[discord.TextChannel | discord.Thread]:
+        if not channel_id:
+            return None
+        ch = self.get_channel(channel_id)
+        if ch is None:
+            try:
+                ch = await self.fetch_channel(channel_id)
+            except Exception as exc:
+                log.warning("No se pudo obtener canal %s: %s", channel_id, exc)
+                return None
+        if isinstance(ch, (discord.TextChannel, discord.Thread)):
+            return ch
+        return None
+
     async def refresh_panel(self) -> None:
-        if not state.panel_channel_id or not state.panel_message_id:
+        targets: list[tuple[Optional[str], int, int]] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        for gkey, pair in list(state.panels.items()):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                try:
+                    cid, mid = int(pair[0]), int(pair[1])
+                except Exception:
+                    continue
+                if cid > 0 and mid > 0 and (cid, mid) not in seen_pairs:
+                    seen_pairs.add((cid, mid))
+                    targets.append((str(gkey), cid, mid))
+        if (
+            state.panel_channel_id
+            and state.panel_message_id
+            and (state.panel_channel_id, state.panel_message_id) not in seen_pairs
+        ):
+            targets.append((None, state.panel_channel_id, state.panel_message_id))
+        if not targets:
             return
-        try:
-            channel = self.get_channel(state.panel_channel_id)
-            if channel is None:
-                channel = await self.fetch_channel(state.panel_channel_id)
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
-                msg = await channel.fetch_message(state.panel_message_id)
-                await msg.edit(embed=state.build_status_embed(), view=ControlPanelView())
-        except discord.NotFound:
-            state.panel_message_id = None
-            state.stats_dirty = True
-            log.info("El mensaje de panel anterior fue borrado; referencia limpiada.")
-        except Exception as exc:
-            log.warning("No se pudo actualizar el panel: %s", exc)
+        embed = state.build_status_embed()
+        view = ControlPanelView()
+        for gkey, cid, mid in targets:
+            try:
+                channel = await self._resolve_text_channel(cid)
+                if channel is not None:
+                    msg = await channel.fetch_message(mid)
+                    await msg.edit(embed=embed, view=view)
+            except discord.NotFound:
+                if gkey is not None:
+                    state.panels.pop(gkey, None)
+                if state.panel_message_id == mid:
+                    state.panel_message_id = None
+                state.stats_dirty = True
+                log.info("El mensaje de panel (%s) fue borrado; referencia limpiada.", mid)
+            except Exception as exc:
+                log.warning("No se pudo actualizar el panel (%s): %s", mid, exc)
 
     async def cleanup_old_panel(
         self,
@@ -958,28 +1013,27 @@ class TerrariaBot(discord.Client):
     async def send_notice(
         self, message: str, color: int = 0x57F287, alert_key: Optional[str] = None
     ) -> None:
-        if not DISCORD_CHANNEL_ID:
+        channel_ids = self.get_notice_channel_ids()
+        if not channel_ids:
             return
-        channel = self.get_channel(DISCORD_CHANNEL_ID)
-        if channel is None:
+        mention = self._alert_mention_text(alert_key)
+        ts = datetime.now(timezone.utc)
+        for cid in channel_ids:
+            channel = await self._resolve_text_channel(cid)
+            if channel is None:
+                continue
             try:
-                channel = await self.fetch_channel(DISCORD_CHANNEL_ID)
+                embed = discord.Embed(description=message, color=color, timestamp=ts)
+                if mention:
+                    await channel.send(
+                        content=mention,
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                else:
+                    await channel.send(embed=embed)
             except Exception as exc:
-                log.warning("No se pudo obtener canal %s: %s", DISCORD_CHANNEL_ID, exc)
-                return
-        if isinstance(channel, (discord.TextChannel, discord.Thread)):
-            embed = discord.Embed(
-                description=message, color=color, timestamp=datetime.now(timezone.utc)
-            )
-            mention = self._alert_mention_text(alert_key)
-            if mention:
-                await channel.send(
-                    content=mention,
-                    embed=embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                )
-            else:
-                await channel.send(embed=embed)
+                log.warning("No se pudo enviar aviso al canal %s: %s", cid, exc)
 
     # --- GitHub Persistence Helpers ---
     async def load_stats_from_github(self) -> None:
@@ -1110,9 +1164,42 @@ class TerrariaBot(discord.Client):
                     }
                 if parsed.get("first_blood_player"):
                     state.first_blood_player = str(parsed["first_blood_player"])
-                if isinstance(parsed.get("voted_role_holders"), dict):
+                if parsed.get("voted_role_holders") and isinstance(parsed.get("voted_role_holders"), dict):
                     state.voted_role_holders = {
                         str(k): str(v) for k, v in parsed["voted_role_holders"].items() if k and str(v).isdigit()
+                    }
+                # v9.1 multi-server fields
+                if isinstance(parsed.get("extra_notice_channels"), list):
+                    state.extra_notice_channels = [
+                        int(x) for x in parsed["extra_notice_channels"] if str(x).isdigit() and int(x) > 0
+                    ]
+                else:
+                    state.extra_notice_channels = list(DEFAULT_EXTRA_NOTICE_CHANNELS)
+                if isinstance(parsed.get("panels"), dict):
+                    state.panels = {
+                        str(gk): [int(pair[0]), int(pair[1])]
+                        for gk, pair in parsed["panels"].items()
+                        if isinstance(pair, list) and len(pair) == 2 and str(pair[0]).isdigit() and str(pair[1]).isdigit()
+                    }
+                if state.role_guild_id and state.panel_channel_id and state.panel_message_id:
+                    state.panels.setdefault(str(state.role_guild_id), [state.panel_channel_id, state.panel_message_id])
+                if isinstance(parsed.get("guild_role_ids"), dict):
+                    state.guild_role_ids = {
+                        str(gk): {str(rk): int(rv) for rk, rv in rmap.items() if str(rv).isdigit()}
+                        for gk, rmap in parsed["guild_role_ids"].items()
+                        if isinstance(rmap, dict)
+                    }
+                if state.role_guild_id and state.role_ids:
+                    state.guild_role_ids.setdefault(str(state.role_guild_id), dict(state.role_ids))
+                if isinstance(parsed.get("guild_role_holders"), dict):
+                    state.guild_role_holders = {
+                        str(gk): {
+                            str(rk): [str(u) for u in vals if str(u).isdigit()]
+                            for rk, vals in rmap.items()
+                            if isinstance(vals, list)
+                        }
+                        for gk, rmap in parsed["guild_role_holders"].items()
+                        if isinstance(rmap, dict)
                     }
                 log.info(
                     "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
@@ -1163,6 +1250,8 @@ class TerrariaBot(discord.Client):
                 "progress": state.progress,
                 "panel_channel_id": state.panel_channel_id,
                 "panel_message_id": state.panel_message_id,
+                "panels": state.panels,
+                "extra_notice_channels": state.extra_notice_channels,
                 "base_x": state.base_x,
                 "base_y": state.base_y,
                 "base_radius_x": state.base_radius_x,
@@ -1177,7 +1266,9 @@ class TerrariaBot(discord.Client):
                 "roles_enabled": state.roles_enabled,
                 "role_guild_id": state.role_guild_id,
                 "role_ids": state.role_ids,
+                "guild_role_ids": state.guild_role_ids,
                 "role_holders_multi": state.role_holders_multi,
+                "guild_role_holders": state.guild_role_holders,
                 "user_shimmer_owned": state.user_shimmer_owned,
                 "coins": state.coins,
                 "active_bet": state.active_bet,
@@ -1222,26 +1313,30 @@ class TerrariaBot(discord.Client):
                     log.warning("No se pudieron guardar stats en GitHub: %s", exc)
                     return
 
-    # --- v8 Auto-Roles Engine (17 roles) ---
-    async def resolve_role_guild(self, explicit_guild: Optional[discord.Guild] = None) -> Optional[discord.Guild]:
+    # --- Auto-Roles Engine (24 roles, multi-server) ---
+    async def resolve_role_guilds(self, explicit_guild: Optional[discord.Guild] = None) -> list[discord.Guild]:
         if explicit_guild is not None:
-            return explicit_guild
+            return [explicit_guild]
+        guilds: list[discord.Guild] = []
+        seen_ids: set[int] = set()
+
+        def _add_guild(g: Optional[discord.Guild]) -> None:
+            if g is not None and g.id not in seen_ids:
+                seen_ids.add(g.id)
+                guilds.append(g)
+
         if state.role_guild_id:
-            g = self.get_guild(state.role_guild_id)
-            if g is not None:
-                return g
-        for cid in (DISCORD_CHANNEL_ID, state.panel_channel_id):
-            if not cid:
-                continue
-            ch = self.get_channel(cid)
-            if ch is None:
-                try:
-                    ch = await self.fetch_channel(cid)
-                except Exception:
-                    ch = None
+            _add_guild(self.get_guild(state.role_guild_id))
+        for gk in list(state.guild_role_ids.keys()) + list(state.panels.keys()):
+            if str(gk).isdigit():
+                _add_guild(self.get_guild(int(gk)))
+        for cid in self.get_notice_channel_ids():
+            ch = await self._resolve_text_channel(cid)
             if ch is not None and getattr(ch, "guild", None) is not None:
-                return ch.guild
-        return self.guilds[0] if self.guilds else None
+                _add_guild(ch.guild)
+        if not guilds and self.guilds:
+            _add_guild(self.guilds[0])
+        return guilds
 
     def _compute_desired_roles(self) -> tuple[dict[str, set[str]], dict[str, str]]:
         desired: dict[str, set[str]] = {r["key"]: set() for r in AUTO_ROLES_CATALOG}
@@ -1435,121 +1530,144 @@ class TerrariaBot(discord.Client):
             return False, "Bot aún iniciando."
 
         async with self.roles_lock:
-            target_guild = await self.resolve_role_guild(guild)
-            if target_guild is None:
+            target_guilds = await self.resolve_role_guilds(guild)
+            if not target_guilds:
                 return False, "No encontré el servidor de Discord todavía."
-            if state.role_guild_id != target_guild.id:
-                state.role_guild_id = target_guild.id
-                state.stats_dirty = True
-
-            me = target_guild.me
-            if me is None and self.user is not None:
-                try:
-                    me = await target_guild.fetch_member(self.user.id)
-                except Exception:
-                    me = None
-            if me is None or not me.guild_permissions.manage_roles:
-                return False, "Falta el permiso **Administrar roles** en el rol `Terraria cuevi`."
 
             desired, reasons = self._compute_desired_roles()
             announcements: list[tuple[str, int]] = []
+            announced_keys: set[str] = set()
             changes_made = 0
             blocked_roles: list[str] = []
+            perm_missing_guilds: list[str] = []
+            synced_any = False
 
             known_uids = {str(u) for u in state.player_links.values() if str(u).isdigit()}
             known_uids |= {str(u) for u in state.player_classes.keys() if str(u).isdigit()}
             known_uids |= {str(u) for u in state.voted_role_holders.values() if str(u).isdigit()}
 
-            for rdef in AUTO_ROLES_CATALOG:
-                rk = rdef["key"]
-                rname = rdef["name"]
-                new_uids = desired.get(rk, set())
-                prev_uids = set(state.role_holders_multi.get(rk, []))
-
-                role: Optional[discord.Role] = None
-                saved_id = state.role_ids.get(rk)
-                if saved_id:
-                    role = target_guild.get_role(int(saved_id))
-                if role is None:
-                    role = discord.utils.get(target_guild.roles, name=rname)
-                    if role is not None and state.role_ids.get(rk) != role.id:
-                        state.role_ids[rk] = role.id
-                        state.stats_dirty = True
-
-                if role is None and (new_uids or create_missing):
-                    try:
-                        role = await target_guild.create_role(
-                            name=rname,
-                            colour=discord.Colour(int(rdef["color"])),
-                            hoist=bool(rdef.get("hoist", False)),
-                            mentionable=False,
-                            reason="Terraria Bot v9: roles automáticos",
-                        )
-                        state.role_ids[rk] = role.id
-                        state.stats_dirty = True
-                    except Exception as exc:
-                        log.warning("No se pudo crear rol %s: %s", rname, exc)
-                        blocked_roles.append(rname)
-                        continue
-
-                if role is None:
-                    continue
-
-                if role >= me.top_role:
-                    blocked_roles.append(rname)
-                    continue
-
-                if create_missing:
-                    to_add = set(new_uids)
-                    to_rem = (prev_uids | known_uids) - new_uids
-                else:
-                    to_add = new_uids - prev_uids
-                    to_rem = prev_uids - new_uids
-                final_uids = set(prev_uids)
-
-                for uid in to_rem:
-                    try:
-                        member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
-                        if role in member.roles:
-                            await member.remove_roles(role, reason="Terraria Bot v9: actualización de roles")
-                            changes_made += 1
-                        final_uids.discard(uid)
-                    except discord.NotFound:
-                        final_uids.discard(uid)
-                    except Exception as exc:
-                        log.debug("No pude quitar rol %s a %s: %s", rname, uid, exc)
-
-                for uid in to_add:
-                    try:
-                        member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
-                        if role not in member.roles:
-                            await member.add_roles(role, reason="Terraria Bot v9: actualización de roles")
-                            changes_made += 1
-                        final_uids.add(uid)
-                    except discord.NotFound:
-                        continue
-                    except Exception as exc:
-                        log.debug("No pude dar rol %s a %s: %s", rname, uid, exc)
-
-                if sorted(final_uids) != sorted(prev_uids):
-                    state.role_holders_multi[rk] = sorted(final_uids)
+            for target_guild in target_guilds:
+                gid_str = str(target_guild.id)
+                if state.role_guild_id is None:
+                    state.role_guild_id = target_guild.id
                     state.stats_dirty = True
 
-                # Crown transfer announcements
-                if announce and rdef["category"] == "crown" and len(new_uids) == 1:
-                    new_uid = next(iter(new_uids))
-                    old_uid = next(iter(prev_uids), None)
-                    if new_uid != old_uid and new_uid in final_uids:
-                        rsn = reasons.get(rk, "")
-                        rsn_txt = f" *({rsn})*" if rsn else ""
-                        if old_uid:
-                            msg = (
-                                f"👑 **¡Cambio de corona!** <@{new_uid}> le quitó el rol **{rname}** "
-                                f"a <@{old_uid}>{rsn_txt}."
+                me = target_guild.me
+                if me is None and self.user is not None:
+                    try:
+                        me = await target_guild.fetch_member(self.user.id)
+                    except Exception:
+                        me = None
+                if me is None or not me.guild_permissions.manage_roles:
+                    perm_missing_guilds.append(target_guild.name)
+                    continue
+
+                synced_any = True
+                g_role_ids = state.guild_role_ids.setdefault(gid_str, {})
+                if not g_role_ids and state.role_guild_id == target_guild.id and state.role_ids:
+                    g_role_ids.update(state.role_ids)
+                g_holders = state.guild_role_holders.setdefault(gid_str, {})
+
+                for rdef in AUTO_ROLES_CATALOG:
+                    rk = rdef["key"]
+                    rname = rdef["name"]
+                    new_uids = desired.get(rk, set())
+                    global_prev_uids = set(state.role_holders_multi.get(rk, []))
+                    prev_uids = set(g_holders.get(rk, global_prev_uids if state.role_guild_id == target_guild.id else []))
+
+                    role: Optional[discord.Role] = None
+                    saved_id = g_role_ids.get(rk)
+                    if saved_id:
+                        role = target_guild.get_role(int(saved_id))
+                    if role is None:
+                        role = discord.utils.get(target_guild.roles, name=rname)
+                        if role is not None and g_role_ids.get(rk) != role.id:
+                            g_role_ids[rk] = role.id
+                            if state.role_guild_id == target_guild.id:
+                                state.role_ids[rk] = role.id
+                            state.stats_dirty = True
+
+                    if role is None and (new_uids or create_missing):
+                        try:
+                            role = await target_guild.create_role(
+                                name=rname,
+                                colour=discord.Colour(int(rdef["color"])),
+                                hoist=bool(rdef.get("hoist", False)),
+                                mentionable=False,
+                                reason="Terraria Bot v9: roles automáticos",
                             )
-                        else:
-                            msg = f"👑 **¡Nuevo titular!** <@{new_uid}> ganó el rol **{rname}**{rsn_txt}."
-                        announcements.append((msg, int(rdef["color"])))
+                            g_role_ids[rk] = role.id
+                            if state.role_guild_id == target_guild.id:
+                                state.role_ids[rk] = role.id
+                            state.stats_dirty = True
+                        except Exception as exc:
+                            log.warning("No se pudo crear rol %s en %s: %s", rname, target_guild.name, exc)
+                            blocked_roles.append(f"{rname} ({target_guild.name})")
+                            continue
+
+                    if role is None:
+                        continue
+
+                    if role >= me.top_role:
+                        blocked_roles.append(f"{rname} ({target_guild.name})")
+                        continue
+
+                    if create_missing:
+                        to_add = set(new_uids)
+                        to_rem = (prev_uids | known_uids) - new_uids
+                    else:
+                        to_add = new_uids - prev_uids
+                        to_rem = prev_uids - new_uids
+                    final_uids = set(prev_uids)
+
+                    for uid in to_rem:
+                        try:
+                            member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
+                            if role in member.roles:
+                                await member.remove_roles(role, reason="Terraria Bot v9: actualización de roles")
+                                changes_made += 1
+                            final_uids.discard(uid)
+                        except discord.NotFound:
+                            final_uids.discard(uid)
+                        except Exception as exc:
+                            log.debug("No pude quitar rol %s a %s en %s: %s", rname, uid, target_guild.name, exc)
+
+                    for uid in to_add:
+                        try:
+                            member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
+                            if role not in member.roles:
+                                await member.add_roles(role, reason="Terraria Bot v9: actualización de roles")
+                                changes_made += 1
+                            final_uids.add(uid)
+                        except discord.NotFound:
+                            continue
+                        except Exception as exc:
+                            log.debug("No pude dar rol %s a %s en %s: %s", rname, uid, target_guild.name, exc)
+
+                    if sorted(final_uids) != sorted(prev_uids):
+                        g_holders[rk] = sorted(final_uids)
+                        state.stats_dirty = True
+
+                    # Global crown transfer announcements (announce once across guilds)
+                    if rk not in announced_keys and sorted(new_uids) != sorted(global_prev_uids):
+                        if any(u in final_uids for u in new_uids) or not new_uids:
+                            state.role_holders_multi[rk] = sorted(new_uids)
+                            state.stats_dirty = True
+                        if announce and rdef["category"] == "crown" and len(new_uids) == 1:
+                            new_uid = next(iter(new_uids))
+                            old_uid = next(iter(global_prev_uids), None)
+                            if new_uid != old_uid and new_uid in final_uids:
+                                announced_keys.add(rk)
+                                rsn = reasons.get(rk, "")
+                                rsn_txt = f" *({rsn})*" if rsn else ""
+                                if old_uid:
+                                    msg = (
+                                        f"👑 **¡Cambio de corona!** <@{new_uid}> le quitó el rol **{rname}** "
+                                        f"a <@{old_uid}>{rsn_txt}."
+                                    )
+                                else:
+                                    msg = f"👑 **¡Nuevo titular!** <@{new_uid}> ganó el rol **{rname}**{rsn_txt}."
+                                announcements.append((msg, int(rdef["color"])))
 
             if state.stats_dirty:
                 asyncio.create_task(self.save_stats_to_github())
@@ -1557,6 +1675,8 @@ class TerrariaBot(discord.Client):
             for msg, color in announcements:
                 await self.send_notice(msg, color=color, alert_key="role_change")
 
+            if not synced_any and perm_missing_guilds:
+                return False, f"Falta el permiso **Administrar roles** en: {', '.join(perm_missing_guilds)}."
             if blocked_roles:
                 return True, (
                     f"Sincronizado ({changes_made} cambio(s)), pero el rol `Terraria cuevi` "
@@ -1750,7 +1870,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v9",
+                "version": "v9.1",
             }
         )
 
@@ -1980,31 +2100,32 @@ class TerrariaBot(discord.Client):
                 if sprite_file:
                     resolved = await resolve_wiki_image_urls(self.http_session, [sprite_file])
                     sprite_url = resolved.get(sprite_file) or wiki_file_url(sprite_file)
-                channel = self.get_channel(DISCORD_CHANNEL_ID) if DISCORD_CHANNEL_ID else None
-                if channel is None and DISCORD_CHANNEL_ID:
+                akey = "merchant" if "traveling merchant" in npc_raw.lower() else "npc"
+                mention = self._alert_mention_text(akey)
+                ts = datetime.now(timezone.utc)
+                for cid in self.get_notice_channel_ids():
+                    channel = await self._resolve_text_channel(cid)
+                    if channel is None:
+                        continue
                     try:
-                        channel = await self.fetch_channel(DISCORD_CHANNEL_ID)
-                    except Exception:
-                        channel = None
-                if isinstance(channel, (discord.TextChannel, discord.Thread)):
-                    embed = discord.Embed(
-                        title=f"🏠 ¡Llegó {es_name}!",
-                        description=f"**{es_name}** ha llegado al mundo {state.world_label()}.",
-                        color=0x57F287,
-                        timestamp=datetime.now(timezone.utc),
-                    )
-                    if sprite_url:
-                        embed.set_thumbnail(url=sprite_url)
-                    akey = "merchant" if "traveling merchant" in npc_raw.lower() else "npc"
-                    mention = self._alert_mention_text(akey)
-                    if mention:
-                        await channel.send(
-                            content=mention,
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
+                        embed = discord.Embed(
+                            title=f"🏠 ¡Llegó {es_name}!",
+                            description=f"**{es_name}** ha llegado al mundo {state.world_label()}.",
+                            color=0x57F287,
+                            timestamp=ts,
                         )
-                    else:
-                        await channel.send(embed=embed)
+                        if sprite_url:
+                            embed.set_thumbnail(url=sprite_url)
+                        if mention:
+                            await channel.send(
+                                content=mention,
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                            )
+                        else:
+                            await channel.send(embed=embed)
+                    except Exception as exc:
+                        log.warning("No se pudo enviar aviso de NPC al canal %s: %s", cid, exc)
 
         elif event == "players_sync":
             raw_list = data.get("players", [])
@@ -2105,20 +2226,95 @@ async def cmd_estado(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(
     name="panel",
-    description="Publica el panel en vivo (se actualiza cada 1 min y reemplaza paneles viejos)",
+    description="Publica el panel en vivo (se actualiza cada 1 min y reemplaza el panel previo de este servidor)",
 )
 async def cmd_panel(interaction: discord.Interaction) -> None:
-    old_ch_id = state.panel_channel_id
-    old_msg_id = state.panel_message_id
+    gkey = str(interaction.guild_id or "dm")
+    old_pair = state.panels.get(gkey)
+    if isinstance(old_pair, (list, tuple)) and len(old_pair) == 2:
+        old_ch_id, old_msg_id = int(old_pair[0]), int(old_pair[1])
+    elif interaction.guild_id is None or state.role_guild_id == interaction.guild_id:
+        old_ch_id = state.panel_channel_id
+        old_msg_id = state.panel_message_id
+    else:
+        old_ch_id = None
+        old_msg_id = None
+
     await interaction.response.send_message(embed=state.build_status_embed(), view=ControlPanelView())
     msg = await interaction.original_response()
-    state.panel_channel_id = interaction.channel_id
-    state.panel_message_id = msg.id
-    if interaction.guild_id:
+    state.panels[gkey] = [interaction.channel_id, msg.id]
+    if state.panel_channel_id is None or (interaction.guild_id and state.role_guild_id == interaction.guild_id):
+        state.panel_channel_id = interaction.channel_id
+        state.panel_message_id = msg.id
+    if interaction.guild_id and state.role_guild_id is None:
         state.role_guild_id = interaction.guild_id
     state.stats_dirty = True
     asyncio.create_task(bot.cleanup_old_panel(old_ch_id, old_msg_id, msg.id))
     asyncio.create_task(bot.save_stats_to_github())
+
+
+@bot.tree.command(
+    name="canal-avisos",
+    description="Configura qué canales reciben avisos automáticos (NPCs, eventos, muertes, jefes)",
+)
+@app_commands.describe(
+    accion="Qué hacer con este canal o ver la lista",
+    canal="Canal objetivo (si se omite, usa el canal actual)",
+)
+@app_commands.choices(
+    accion=[
+        app_commands.Choice(name="Agregar este canal a los avisos", value="agregar"),
+        app_commands.Choice(name="Quitar este canal de los avisos", value="quitar"),
+        app_commands.Choice(name="Ver canales activos", value="ver"),
+    ]
+)
+async def cmd_canal_avisos(
+    interaction: discord.Interaction,
+    accion: str = "ver",
+    canal: Optional[discord.TextChannel] = None,
+) -> None:
+    target_ch = canal or interaction.channel
+    cid = getattr(target_ch, "id", 0)
+    if accion == "agregar":
+        if not cid:
+            await interaction.response.send_message("No pude detectar el ID de este canal.", ephemeral=True)
+            return
+        if cid != DISCORD_CHANNEL_ID and cid not in state.extra_notice_channels:
+            state.extra_notice_channels.append(cid)
+            state.stats_dirty = True
+            await bot.save_stats_to_github()
+            await interaction.response.send_message(
+                f"✅ <#{cid}> (`{cid}`) ahora recibirá todos los avisos automáticos (NPCs, mercaderes, eventos, muertes y jefes)."
+            )
+        else:
+            await interaction.response.send_message(f"ℹ️ <#{cid}> ya estaba en la lista de avisos.", ephemeral=True)
+        return
+
+    if accion == "quitar":
+        if cid == DISCORD_CHANNEL_ID:
+            await interaction.response.send_message(
+                "⚠️ Ese es el canal principal configurado en Heroku y no se puede quitar desde aquí.",
+                ephemeral=True,
+            )
+            return
+        if cid in state.extra_notice_channels:
+            state.extra_notice_channels = [x for x in state.extra_notice_channels if x != cid]
+            state.stats_dirty = True
+            await bot.save_stats_to_github()
+            await interaction.response.send_message(f"🗑️ <#{cid}> fue quitado de los avisos automáticos.")
+        else:
+            await interaction.response.send_message(f"ℹ️ <#{cid}> no estaba en la lista extra de avisos.", ephemeral=True)
+        return
+
+    active = bot.get_notice_channel_ids()
+    lines = [
+        f"• <#{c}> (`{c}`){' *(principal)*' if c == DISCORD_CHANNEL_ID else ''}"
+        for c in active
+    ]
+    await interaction.response.send_message(
+        "📢 **Canales con avisos automáticos activos:**\n" + ("\n".join(lines) if lines else "Ninguno."),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="prender", description="Enciende el servidor de Terraria en GitHub Actions")
@@ -4101,11 +4297,13 @@ async def cmd_vincular(
             state.player_links.pop(k, None)
     state.player_links[clean_p] = uid_str
     if interaction.guild_id:
-        state.role_guild_id = interaction.guild_id
+        if state.role_guild_id is None:
+            state.role_guild_id = interaction.guild_id
+        state.guild_role_ids.setdefault(str(interaction.guild_id), {})
     state.stats_dirty = True
     await bot.save_stats_to_github()
 
-    ok, rmsg = await bot.sync_auto_roles(interaction.guild, announce=False)
+    ok, rmsg = await bot.sync_auto_roles(announce=False)
     extra = f"\n🔄 {rmsg}" if ok else f"\n⚠️ {rmsg}"
     await interaction.followup.send(
         f"✅ Vinculado: personaje **`{clean_p}`** ↔ <@{uid_str}>.{extra}"
