@@ -251,6 +251,8 @@ _BOSS_EN_TO_GUIDE_KEY: dict[str, str] = {
     "queen slime": "queen_slime",
     "the twins": "twins",
     "twins": "twins",
+    "retinazer": "twins",
+    "spazmatism": "twins",
     "the destroyer": "destroyer",
     "destroyer": "destroyer",
     "skeletron prime": "skeletron_prime",

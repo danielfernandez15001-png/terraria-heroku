@@ -307,6 +307,7 @@ class ServerState:
         self.active_boss: Optional[str] = None
         self.active_boss_started_at: Optional[datetime] = None
         self.active_event: Optional[str] = None
+        self._loaded_active_session: Optional[dict] = None
 
         # Empty-server auto-shutdown timer
         self.empty_since: Optional[datetime] = None
@@ -721,6 +722,8 @@ class TerrariaBot(discord.Client):
         self.bg_task: Optional[asyncio.Task] = None
         self.stats_lock = asyncio.Lock()
         self.roles_lock = asyncio.Lock()
+        self.dispatch_lock = asyncio.Lock()
+        self._last_dispatch_at: Optional[datetime] = None
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -728,7 +731,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v9.4).")
+        log.info("Slash commands sincronizados (v9.5).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -789,7 +792,13 @@ class TerrariaBot(discord.Client):
                         state.empty_since = None
                         state.idle_shutdown_triggered = False
                         state.session_started_at = None
+                        state.session_players.clear()
+                        state.session_deaths = 0
+                        state.session_bosses.clear()
+                        state.session_events.clear()
+                        state._loaded_active_session = None
                         state.server_metrics = None
+                        state.stats_dirty = True
                         if state.stats_dirty:
                             await self.save_stats_to_github()
                         await self.send_notice(
@@ -1223,6 +1232,8 @@ class TerrariaBot(discord.Client):
                     }
                 if "chest_diff_enabled" in parsed:
                     state.chest_diff_enabled = bool(parsed["chest_diff_enabled"])
+                raw_as = parsed.get("active_session")
+                state._loaded_active_session = raw_as if isinstance(raw_as, dict) else None
                 log.info(
                     "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
                     BACKUP_REPO,
@@ -1249,11 +1260,58 @@ class TerrariaBot(discord.Client):
                         if state.last_heartbeat is None:
                             state.last_heartbeat = datetime.now(timezone.utc)
                         started = runs[0].get("run_started_at")
-                        if started and state.session_started_at is None:
-                            state.session_started_at = datetime.fromisoformat(
-                                started.replace("Z", "+00:00")
-                            )
+                        run_started_dt: Optional[datetime] = None
+                        if started:
+                            try:
+                                run_started_dt = datetime.fromisoformat(
+                                    started.replace("Z", "+00:00")
+                                )
+                            except Exception:
+                                run_started_dt = None
+
+                        saved = state._loaded_active_session
+                        restored = False
+                        if isinstance(saved, dict):
+                            saved_dt: Optional[datetime] = None
+                            s_started = saved.get("started_at")
+                            if isinstance(s_started, str) and s_started:
+                                try:
+                                    saved_dt = datetime.fromisoformat(
+                                        s_started.replace("Z", "+00:00")
+                                    )
+                                except Exception:
+                                    saved_dt = None
+                            if (
+                                saved_dt is None
+                                or run_started_dt is None
+                                or abs((saved_dt - run_started_dt).total_seconds()) <= 900
+                            ):
+                                state.session_started_at = saved_dt or run_started_dt
+                                state.session_players = {
+                                    str(p) for p in (saved.get("players") or []) if p
+                                }
+                                state.session_deaths = int(saved.get("deaths") or 0)
+                                state.session_bosses = [
+                                    str(b) for b in (saved.get("bosses") or []) if b
+                                ]
+                                state.session_events = [
+                                    str(e) for e in (saved.get("events") or []) if e
+                                ]
+                                state.active_boss = saved.get("active_boss") or None
+                                state.active_event = saved.get("active_event") or None
+                                restored = True
+                                log.info(
+                                    "Sesión activa restaurada (jugadores=%d, muertes=%d, jefes=%d, eventos=%d).",
+                                    len(state.session_players),
+                                    state.session_deaths,
+                                    len(state.session_bosses),
+                                    len(state.session_events),
+                                )
+                        if not restored and run_started_dt is not None and state.session_started_at is None:
+                            state.session_started_at = run_started_dt
                         log.info("Detectado servidor Terraria en ejecución (run %s).", runs[0].get("id"))
+                    else:
+                        state._loaded_active_session = None
         except Exception as exc:
             log.warning("No se pudo verificar estado de Actions: %s", exc)
 
@@ -1300,6 +1358,19 @@ class TerrariaBot(discord.Client):
                 "night_playtime_seconds": {k: round(v, 1) for k, v in state.night_playtime_seconds.items()},
                 "first_blood_player": state.first_blood_player,
                 "voted_role_holders": state.voted_role_holders,
+                "active_session": (
+                    {
+                        "started_at": state.session_started_at.isoformat() if state.session_started_at else None,
+                        "players": sorted(state.session_players),
+                        "deaths": int(state.session_deaths),
+                        "bosses": list(state.session_bosses),
+                        "events": list(state.session_events),
+                        "active_boss": state.active_boss,
+                        "active_event": state.active_event,
+                    }
+                    if state.online
+                    else None
+                ),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             encoded = base64.b64encode(
@@ -1893,7 +1964,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v9.4",
+                "version": "v9.5",
             }
         )
 
@@ -1928,10 +1999,13 @@ class TerrariaBot(discord.Client):
             state.active_boss = None
             state.active_boss_started_at = None
             state.active_event = None
+            state._loaded_active_session = None
             state.world_name = str(data.get("world_name", state.world_name))
             state.world_size = str(data.get("world_size", state.world_size))
             state.difficulty = str(data.get("difficulty", state.difficulty))
             state.max_players = int(data.get("max_players", state.max_players) or 6)
+            state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             await self.send_notice(
                 f"🟢 **Servidor ENCENDIDO**\n"
                 f"IP: **`{SERVER_ADDRESS}`** *(v{SERVER_VERSION})*\n"
@@ -1946,10 +2020,11 @@ class TerrariaBot(discord.Client):
         elif event == "server_stopped":
             state.flush_all_playtimes()
             duration_str = "—"
+            deaths_today = int(state.session_deaths)
             if state.session_started_at:
                 elapsed_secs = (datetime.now(timezone.utc) - state.session_started_at).total_seconds()
                 duration_str = format_duration(elapsed_secs)
-                self._record_session_end(elapsed_secs, state.session_deaths)
+                self._record_session_end(elapsed_secs, deaths_today)
             players_str = ", ".join(sorted(state.session_players)) if state.session_players else "Ninguno"
             bosses_str = ", ".join(state.session_bosses) if state.session_bosses else "Ninguno"
             events_str = ", ".join(state.session_events) if state.session_events else "Ninguno"
@@ -1967,10 +2042,15 @@ class TerrariaBot(discord.Client):
             state.empty_since = None
             state.idle_shutdown_triggered = False
             state.session_started_at = None
+            state.session_players.clear()
+            state.session_deaths = 0
+            state.session_bosses.clear()
+            state.session_events.clear()
+            state._loaded_active_session = None
             state.server_metrics = None
+            state.stats_dirty = True
 
-            if state.stats_dirty:
-                await self.save_stats_to_github()
+            await self.save_stats_to_github()
 
             await self.send_notice(
                 f"🔴 **Servidor APAGADO**\n"
@@ -1978,7 +2058,7 @@ class TerrariaBot(discord.Client):
                 f"**📋 Resumen de la sesión:**\n"
                 f"• ⏱️ Duración: **{duration_str}**\n"
                 f"• 👥 Jugadores: **{players_str}**\n"
-                f"• 💀 Muertes hoy: **{state.session_deaths}**\n"
+                f"• 💀 Muertes hoy: **{deaths_today}**\n"
                 f"• 🏆 Jefes derrotados: **{bosses_str}**\n"
                 f"• 🌙 Eventos: **{events_str}**",
                 color=0xED4245,
@@ -2001,6 +2081,7 @@ class TerrariaBot(discord.Client):
             sj = state.records.setdefault("sessions_joined", {})
             sj[player] = int(sj.get(player, 0)) + 1
             state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             await self.send_notice(
                 f"➡️ **{player}** entró al mundo (**{len(state.players)}/{state.max_players}**)",
                 color=0x3498DB,
@@ -2048,6 +2129,7 @@ class TerrariaBot(discord.Client):
                         "date": now.strftime("%Y-%m-%d"),
                     }
             state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             await self.send_notice(
                 f"💀 **{es_msg}** *(Total de {player}: {state.deaths[player]})*",
                 color=0x992D22,
@@ -2060,6 +2142,8 @@ class TerrariaBot(discord.Client):
             boss_es = translate_boss_name(boss)
             state.active_boss = boss_es
             state.active_boss_started_at = now
+            state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             tip = get_boss_combat_tip(boss)
             notice = f"👁️ **¡{boss_es} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`."
             if tip:
@@ -2095,6 +2179,7 @@ class TerrariaBot(discord.Client):
                 if boss_key == "wall_of_flesh":
                     state.progress["hardmode"] = True
             state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             await self.send_notice(
                 f"🏆 **¡{boss_es} ha sido derrotado{fight_txt}!** *(Veces: {state.bosses_defeated[boss_es]})*",
                 color=0xF1C40F,
@@ -2114,10 +2199,10 @@ class TerrariaBot(discord.Client):
                     state.session_events.append(label)
             if "hardmode" in label.lower() or "espíritus" in label.lower():
                 state.progress["hardmode"] = True
-                state.stats_dirty = True
             if "meteorito" in label.lower():
                 state.progress["spawn_meteor"] = True
-                state.stats_dirty = True
+            state.stats_dirty = True
+            asyncio.create_task(self.save_stats_to_github())
             await self.send_notice(f"{emoji} **{label}**", color=0xE67E22, alert_key="event")
             await self.refresh_panel()
 
@@ -2164,10 +2249,13 @@ class TerrariaBot(discord.Client):
                 changed = (new_players != state.players) or (not state.online) or (not state.players_synced)
                 state.online = True
                 state.players_synced = True
+                added_to_session = False
                 for p in new_players - state.players:
                     state.player_joined_at.setdefault(p, now)
                     state.player_alive_since.setdefault(p, now)
-                    state.session_players.add(p)
+                    if p not in state.session_players:
+                        state.session_players.add(p)
+                        added_to_session = True
                 for p in state.players - new_players:
                     state.flush_player_time(p)
                 state.players = new_players
@@ -2177,6 +2265,9 @@ class TerrariaBot(discord.Client):
                 else:
                     state.empty_since = None
                     state.idle_shutdown_triggered = False
+                if added_to_session:
+                    state.stats_dirty = True
+                    asyncio.create_task(self.save_stats_to_github())
                 if changed:
                     await self.update_presence()
                     await self.refresh_panel()
@@ -2234,23 +2325,53 @@ class TerrariaBot(discord.Client):
     ) -> tuple[bool, str]:
         if not GITHUB_TOKEN:
             return False, "Falta la variable `GITHUB_TOKEN` en Heroku."
-        url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
-        payload = {
-            "ref": "main",
-            "inputs": {
-                "world_name": world_name,
-                "world_size": str(world_size),
-                "difficulty": str(difficulty),
-                "max_players": str(max_players),
-                "auto_relay": auto_relay,
-            },
-        }
         assert self.http_session is not None
-        async with self.http_session.post(url, json=payload, headers=github_headers()) as resp:
-            if resp.status in (200, 201, 204):
-                return True, "Workflow disparado en GitHub Actions."
-            body = await resp.text()
-            return False, f"Error GitHub ({resp.status}): {body[:300]}"
+        async with self.dispatch_lock:
+            if state.online:
+                return False, "El servidor ya está encendido."
+            if self._last_dispatch_at is not None:
+                elapsed = (datetime.now(timezone.utc) - self._last_dispatch_at).total_seconds()
+                if elapsed < 45:
+                    return (
+                        False,
+                        "Ya se envió una orden de encendido hace unos segundos. Espera ~1 min mientras arranca.",
+                    )
+            runs_url = (
+                f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/"
+                f"{WORKFLOW_FILE}/runs?per_page=5"
+            )
+            try:
+                async with self.http_session.get(runs_url, headers=github_headers()) as r_check:
+                    if r_check.status == 200:
+                        rdata = await r_check.json()
+                        for r in rdata.get("workflow_runs") or []:
+                            st = str(r.get("status") or "").lower()
+                            if st in ("in_progress", "queued", "requested", "waiting", "pending"):
+                                return (
+                                    False,
+                                    f"Ya hay una instancia activa o en cola en GitHub Actions "
+                                    f"(run `{r.get('id')}`, estado: `{st}`). Espera ~1 min.",
+                                )
+            except Exception as exc:
+                log.warning("No se pudo verificar cola de Actions antes de encender: %s", exc)
+
+            url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+            payload = {
+                "ref": "main",
+                "inputs": {
+                    "world_name": world_name,
+                    "world_size": str(world_size),
+                    "difficulty": str(difficulty),
+                    "max_players": str(max_players),
+                    "auto_relay": auto_relay,
+                },
+            }
+            async with self.http_session.post(url, json=payload, headers=github_headers()) as resp:
+                if resp.status in (200, 201, 204):
+                    self._last_dispatch_at = datetime.now(timezone.utc)
+                    return True, "Workflow disparado en GitHub Actions."
+                body = await resp.text()
+                return False, f"Error GitHub ({resp.status}): {body[:300]}"
 
 
 bot = TerrariaBot()
@@ -2325,10 +2446,11 @@ async def cmd_canal_avisos(
             await interaction.response.send_message("No pude detectar el ID de este canal.", ephemeral=True)
             return
         if cid != DISCORD_CHANNEL_ID and cid not in state.extra_notice_channels:
+            await interaction.response.defer()
             state.extra_notice_channels.append(cid)
             state.stats_dirty = True
             await bot.save_stats_to_github()
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ <#{cid}> (`{cid}`) ahora recibirá todos los avisos automáticos (NPCs, mercaderes, eventos, muertes y jefes)."
             )
         else:
@@ -2343,10 +2465,11 @@ async def cmd_canal_avisos(
             )
             return
         if cid in state.extra_notice_channels:
+            await interaction.response.defer()
             state.extra_notice_channels = [x for x in state.extra_notice_channels if x != cid]
             state.stats_dirty = True
             await bot.save_stats_to_github()
-            await interaction.response.send_message(f"🗑️ <#{cid}> fue quitado de los avisos automáticos.")
+            await interaction.followup.send(f"🗑️ <#{cid}> fue quitado de los avisos automáticos.")
         else:
             await interaction.response.send_message(f"ℹ️ <#{cid}> no estaba en la lista extra de avisos.", ephemeral=True)
         return
@@ -3368,8 +3491,10 @@ class CraftTrackerView(discord.ui.View):
         embed, file = await _build_craft_embed_and_file(self)
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
         asyncio.create_task(bot.save_stats_to_github())
-        if interaction.guild and (len(current) >= 10 or (prev_len >= 10 > len(current))):
-            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=False))
+        if interaction.guild_id:
+            state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+        if len(current) >= 10 or (prev_len >= 10 > len(current)):
+            asyncio.create_task(bot.sync_auto_roles(announce=False))
 
     async def _navigate_to(self, interaction: discord.Interaction, item_en: str, push: bool) -> None:
         new_recs = await fetch_wiki_recipes(bot.http_session, item_en)
@@ -3752,8 +3877,9 @@ class ClassSelectorView(discord.ui.View):
             state.player_classes[str(interaction.user.id)] = cls_key
             state.stats_dirty = True
             asyncio.create_task(bot.save_stats_to_github())
-            if interaction.guild:
-                await bot.sync_auto_roles(interaction.guild, announce=False)
+            if interaction.guild_id:
+                state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+            await bot.sync_auto_roles(announce=False)
         embed = build_class_embed(interaction.user, cls_key)
         await interaction.edit_original_response(embed=embed, view=self)
 
@@ -3802,8 +3928,9 @@ async def cmd_clase(
             state.player_classes[str(interaction.user.id)] = ckey
             state.stats_dirty = True
             await bot.save_stats_to_github()
-            if interaction.guild:
-                await bot.sync_auto_roles(interaction.guild, announce=False)
+            if interaction.guild_id:
+                state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+            await bot.sync_auto_roles(announce=False)
     else:
         ckey = state.player_classes.get(str(interaction.user.id), "team")
     await interaction.followup.send(embed=build_class_embed(interaction.user, ckey), view=ClassSelectorView())
@@ -4140,8 +4267,9 @@ class TasksView(discord.ui.View):
         self._build()
         await interaction.edit_original_response(embed=build_tasks_embed(), view=self)
         asyncio.create_task(bot.save_stats_to_github())
-        if interaction.guild:
-            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=True))
+        if interaction.guild_id:
+            state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+        asyncio.create_task(bot.sync_auto_roles(announce=True))
 
     async def _on_add(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(AddTaskModal())
@@ -4558,7 +4686,9 @@ class RolesDashboardView(discord.ui.View):
     @discord.ui.button(label="Sincronizar roles", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
     async def btn_sync(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(thinking=True)
-        ok, msg = await bot.sync_auto_roles(interaction.guild, announce=True, create_missing=True)
+        if interaction.guild_id:
+            state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+        ok, msg = await bot.sync_auto_roles(announce=True, create_missing=True)
         await interaction.edit_original_response(embed=build_roles_embed(interaction.guild), view=self)
         await interaction.followup.send(("✅ " if ok else "⚠️ ") + msg, ephemeral=True)
 
@@ -4908,8 +5038,9 @@ class BetView(discord.ui.View):
                 )
             )
             asyncio.create_task(bot.save_stats_to_github())
-            if si.guild:
-                asyncio.create_task(bot.sync_auto_roles(si.guild, announce=True))
+            if si.guild_id:
+                state.guild_role_ids.setdefault(str(si.guild_id), {})
+            asyncio.create_task(bot.sync_auto_roles(announce=True))
 
         sel.callback = _pick_winner
         v.add_item(sel)
@@ -5068,8 +5199,9 @@ class ChallengeView(discord.ui.View):
         state.stats_dirty = True
         await interaction.response.edit_message(embed=build_challenge_embed(), view=self)
         asyncio.create_task(bot.save_stats_to_github())
-        if interaction.guild:
-            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=True))
+        if interaction.guild_id:
+            state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+        asyncio.create_task(bot.sync_auto_roles(announce=True))
 
     @discord.ui.button(label="Ranking", emoji="🏆", style=discord.ButtonStyle.secondary, row=0)
     async def btn_rank(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -5376,6 +5508,7 @@ class RaffleView(discord.ui.View):
 @app_commands.describe(item="Ítem que se va a sortear")
 @app_commands.autocomplete(item=crafteo_autocomplete)
 async def cmd_sortear(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer()
     resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
     disp = item.strip()[:80]
     thumb: Optional[str] = None
@@ -5388,7 +5521,7 @@ async def cmd_sortear(interaction: discord.Interaction, item: str) -> None:
                 urls = await resolve_wiki_image_urls(bot.http_session, [fn])
                 thumb = urls.get(fn)
     view = RaffleView(disp, interaction.user.id, thumb)
-    await interaction.response.send_message(embed=view._embed(), view=view)
+    await interaction.followup.send(embed=view._embed(), view=view)
 
 
 # --- 8. /poster ---
@@ -5547,8 +5680,9 @@ class RoleVoteView(discord.ui.View):
         state.stats_dirty = True
         await interaction.response.edit_message(embed=self._tally_embed(winner_uid=winner), view=None)
         asyncio.create_task(bot.save_stats_to_github())
-        if interaction.guild:
-            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=False, create_missing=False))
+        if interaction.guild_id:
+            state.guild_role_ids.setdefault(str(interaction.guild_id), {})
+        asyncio.create_task(bot.sync_auto_roles(announce=False, create_missing=False))
 
 
 @bot.tree.command(

@@ -324,7 +324,12 @@ jobs:
           ) &
           TERRARIA_WRAP_PID=$!
 
+          SHUTDOWN_DONE=0
           shutdown_graceful() {
+            if [ "${SHUTDOWN_DONE:-0}" -eq 1 ]; then
+              return 0
+            fi
+            SHUTDOWN_DONE=1
             local reason
             reason=$(cat "$STOP_REASON_FILE" 2>/dev/null || echo "Cierre normal")
             echo "[shutdown] $reason"
@@ -346,7 +351,7 @@ jobs:
             exec 3>&- || true
             rm -f "$FIFO" "$SHUTDOWN_FLAG"
           }
-          trap shutdown_graceful SIGTERM SIGINT
+          trap 'shutdown_graceful; exit 0' SIGTERM SIGINT
 
           START_TS=$(date +%s)
           LAST_BACKUP_TS=$START_TS
@@ -402,6 +407,7 @@ jobs:
                     SHUTDOWN_AT=$NOW_TS
                   elif [ "$CTYPE" = "shutdown" ]; then
                     MINS=$(echo "$RESP" | jq -r ".commands[$i].minutes // 0")
+                    echo "manual_stop=true" >> "$GITHUB_OUTPUT"
                     if [ "$MINS" -le 0 ]; then
                       echo "Apagado inmediato desde Discord" > "$STOP_REASON_FILE"
                       echo "say [AVISO] Apagado inmediato ordenado desde Discord!" >&3 || true
@@ -463,7 +469,7 @@ jobs:
           shutdown_graceful
 
       - name: Disparar siguiente relevo (si auto_relay = true o /reiniciar)
-        if: inputs.auto_relay == true || steps.main.outputs.restart == 'true'
+        if: (inputs.auto_relay == true && steps.main.outputs.manual_stop != 'true') || steps.main.outputs.restart == 'true'
         run: |
           echo "[relay] Lanzando siguiente instancia de Terraria Relay..."
           gh workflow run terraria-relay.yml \

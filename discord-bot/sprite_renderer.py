@@ -204,7 +204,13 @@ def translate_station(station_en: str) -> str:
 def translate_boss_name(boss_en: str) -> str:
     _load_index()
     clean = (boss_en or "").strip()
-    return _BOSSES.get(clean.lower(), clean)
+    low = clean.lower()
+    if low in _BOSSES:
+        return _BOSSES[low]
+    return {
+        "retinazer": "Retinazer (Los Gemelos)",
+        "spazmatism": "Espasmatismo (Los Gemelos)",
+    }.get(low, clean)
 
 
 def translate_mob_name(mob_en: str) -> str:
@@ -753,9 +759,19 @@ async def check_which_have_recipes(
                     data = await resp.json()
                     for row in data.get("cargoquery") or []:
                         t = row.get("title") or {}
-                        raw_args = str(t.get("args") or "").lower()
+                        raw_args = html.unescape(str(t.get("args") or ""))
                         station = str(t.get("station") or "").strip().lower()
-                        if "#i:old" in raw_args or station == "shimmer":
+                        if "#i:old" in raw_args.lower() or station == "shimmer":
+                            continue
+                        ing_list: list[dict] = []
+                        for part in raw_args.split("^"):
+                            part = part.strip()
+                            if not part:
+                                continue
+                            nm = _clean_wiki_item_name(part.split("¦")[0])
+                            if nm:
+                                ing_list.append({"name": nm})
+                        if not ing_list or _is_uncraft_recipe(ing_list):
                             continue
                         rname = html.unescape(str(t.get("result") or "")).strip().lower()
                         if rname:
@@ -1346,7 +1362,7 @@ async def fetch_wiki_drops(
 
 
 def _pick_best_recipe(
-    recipes: list[dict], path: frozenset[str], is_crimson: bool
+    recipes: list[dict], path: frozenset[str], is_crimson: bool, reject_uncraft: bool = False
 ) -> Optional[dict]:
     """Selects an acyclic recipe, favoring Crimson or Corruption variants matching the world."""
     candidates: list[tuple[int, dict]] = []
@@ -1355,6 +1371,8 @@ def _pick_best_recipe(
         if not ings:
             continue
         if any(i["name"].strip().lower() in path for i in ings):
+            continue
+        if reject_uncraft and _is_uncraft_recipe(ings):
             continue
         score = 0
         ing_lows = " | ".join(i["name"].lower() for i in ings)
@@ -1435,7 +1453,7 @@ async def compute_total_base_materials(
             _add_leaf(name_en, iid, needed_qty)
             return
 
-        rec = _pick_best_recipe(recs, path, is_crimson)
+        rec = _pick_best_recipe(recs, path, is_crimson, reject_uncraft=(depth > 0))
         if rec is None:
             _add_leaf(name_en, iid, needed_qty)
             return

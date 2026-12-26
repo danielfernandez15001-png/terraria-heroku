@@ -661,7 +661,12 @@ class TerrariaStreamTracker:
 
     def feed_tcp(self, dst_ip: bytes, dst_port: int, seq: int, flags: int, payload: bytes) -> None:
         key = (dst_ip, dst_port)
+        now = time.monotonic()
         with self._lock:
+            if len(self.streams) > 32:
+                stale = [k for k, s in self.streams.items() if now - s.last_seen > 600.0]
+                for k in stale:
+                    self.streams.pop(k, None)
             if flags & 0x02:  # SYN
                 self.streams[key] = TcpStreamState(next_seq=(seq + 1) & 0xFFFFFFFF)
                 if payload:
@@ -670,7 +675,7 @@ class TerrariaStreamTracker:
             if flags & 0x05:  # FIN (0x01) or RST (0x04)
                 st = self.streams.get(key)
                 if st is not None and payload:
-                    st.last_seen = time.monotonic()
+                    st.last_seen = now
                     self._append_segment(st, seq, payload)
                 self.streams.pop(key, None)
                 return
@@ -680,7 +685,7 @@ class TerrariaStreamTracker:
             if st is None:
                 st = TcpStreamState(next_seq=seq)
                 self.streams[key] = st
-            st.last_seen = time.monotonic()
+            st.last_seen = now
             self._append_segment(st, seq, payload)
 
 
@@ -735,7 +740,7 @@ def sniff_loop(port: int, tracker: TerrariaStreamTracker, stop_event: threading.
     try:
         while not stop_event.is_set():
             try:
-                pkt, addr = sock.recvfrom(65535)
+                pkt, addr = sock.recvfrom(131072)
             except socket.timeout:
                 continue
             except OSError:
