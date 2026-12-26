@@ -168,6 +168,8 @@ class ServerState:
         self.session_deaths: int = 0
         self.session_bosses: list[str] = []
         self.session_events: list[str] = []
+        self.active_boss: Optional[str] = None
+        self.active_event: Optional[str] = None
 
         # Empty-server auto-shutdown timer
         self.empty_since: Optional[datetime] = None
@@ -284,7 +286,23 @@ class ServerState:
         }
         self.stats_dirty = True
 
+    def next_boss_info(self) -> tuple[int, Optional[str]]:
+        bosses = self.progress.get("bosses", {})
+        defeated = 0
+        next_b: Optional[str] = None
+        for key, label, _ in BOSS_ORDER:
+            if bosses.get(key):
+                defeated += 1
+            elif next_b is None:
+                next_b = label
+        return defeated, next_b
+
     def build_status_embed(self) -> discord.Embed:
+        defeated, next_b = self.next_boss_info()
+        boss_progress = f"{defeated}/{len(BOSS_ORDER)}"
+        next_txt = f"➡️ **{next_b}** ({boss_progress})" if next_b else f"🏆 **¡Todos derrotados!** ({boss_progress})"
+        hm_txt = "Hardmode ✅" if self.progress.get("hardmode") else "Pre-Hardmode"
+
         if self.online:
             names = ", ".join(sorted(self.players)) if self.players else "Nadie conectado ahora"
             embed = discord.Embed(title="🟢 Terraria: EN LÍNEA", color=0x57F287)
@@ -295,7 +313,7 @@ class ServerState:
             )
             embed.add_field(
                 name="Mundo",
-                value=f"**{self.world_name}** ({self.size_label()} · {self.difficulty_label()})",
+                value=f"**{self.world_name}** ({self.size_label()} · {self.difficulty_label()} · {hm_txt})",
                 inline=False,
             )
             embed.add_field(
@@ -303,6 +321,11 @@ class ServerState:
                 value=f"**{len(self.players)}/{self.max_players}** — {names}",
                 inline=False,
             )
+            embed.add_field(name="Próximo jefe", value=next_txt, inline=False)
+            if self.active_boss:
+                embed.add_field(name="⚔️ Jefe activo", value=f"**{self.active_boss}**", inline=True)
+            if self.active_event:
+                embed.add_field(name="🌙 Evento / alerta", value=self.active_event, inline=True)
             if self.session_started_at:
                 uptime = format_duration(
                     (datetime.now(timezone.utc) - self.session_started_at).total_seconds()
@@ -316,12 +339,13 @@ class ServerState:
                 title="🔴 Terraria: APAGADO",
                 description=(
                     f"IP: `{SERVER_ADDRESS}` *(v{SERVER_VERSION})*\n"
-                    f"Mundo: **{self.world_name}** ({self.size_label()} · {self.difficulty_label()})\n"
+                    f"Mundo: **{self.world_name}** ({self.size_label()} · {self.difficulty_label()} · {hm_txt})\n"
+                    f"Próximo jefe: {next_txt}\n\n"
                     "Usa **`/prender`** o el botón **🟢 Prender** para iniciar el servidor."
                 ),
                 color=0xED4245,
             )
-        embed.set_footer(text=f"Auto-apagado si está vacío {IDLE_SHUTDOWN_MINUTES} min")
+        embed.set_footer(text=f"Panel en vivo · Auto-apagado si está vacío {IDLE_SHUTDOWN_MINUTES} min")
         embed.timestamp = datetime.now(timezone.utc)
         return embed
 
@@ -392,6 +416,7 @@ class TerrariaBot(discord.Client):
         self.http_session = aiohttp.ClientSession()
         self.add_view(ControlPanelView())
         await self.load_stats_from_github()
+        await self.sync_online_from_github()
         await self.tree.sync()
         log.info("Slash commands sincronizados (v3).")
         await self.start_web_server()
@@ -517,9 +542,36 @@ class TerrariaBot(discord.Client):
                     }
                     if isinstance(parsed.get("progress"), dict):
                         state.progress.update(parsed["progress"])
-                    log.info("Estadísticas y progreso cargados desde %s/%s.", BACKUP_REPO, STATS_PATH)
+                    if parsed.get("panel_channel_id"):
+                        state.panel_channel_id = int(parsed["panel_channel_id"])
+                    if parsed.get("panel_message_id"):
+                        state.panel_message_id = int(parsed["panel_message_id"])
+                    log.info("Estadísticas, progreso y panel cargados desde %s/%s.", BACKUP_REPO, STATS_PATH)
         except Exception as exc:
             log.warning("No se pudieron cargar stats desde GitHub: %s", exc)
+
+    async def sync_online_from_github(self) -> None:
+        if not GITHUB_TOKEN or not GITHUB_REPO or not self.http_session:
+            return
+        url = (
+            f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/"
+            f"{WORKFLOW_FILE}/runs?status=in_progress&per_page=1"
+        )
+        try:
+            async with self.http_session.get(url, headers=github_headers()) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    runs = data.get("workflow_runs", [])
+                    if runs:
+                        state.online = True
+                        started = runs[0].get("run_started_at")
+                        if started and state.session_started_at is None:
+                            state.session_started_at = datetime.fromisoformat(
+                                started.replace("Z", "+00:00")
+                            )
+                        log.info("Detectado servidor Terraria en ejecución (run %s).", runs[0].get("id"))
+        except Exception as exc:
+            log.warning("No se pudo verificar estado de Actions: %s", exc)
 
     async def save_stats_to_github(self) -> None:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
@@ -531,6 +583,8 @@ class TerrariaBot(discord.Client):
             "playtime_seconds": {k: round(v, 1) for k, v in state.playtime_seconds.items()},
             "bosses_defeated": state.bosses_defeated,
             "progress": state.progress,
+            "panel_channel_id": state.panel_channel_id,
+            "panel_message_id": state.panel_message_id,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         encoded = base64.b64encode(
@@ -691,6 +745,8 @@ class TerrariaBot(discord.Client):
             state.session_deaths = 0
             state.session_bosses.clear()
             state.session_events.clear()
+            state.active_boss = None
+            state.active_event = None
             state.world_name = str(data.get("world_name", state.world_name))
             state.world_size = str(data.get("world_size", state.world_size))
             state.difficulty = str(data.get("difficulty", state.difficulty))
@@ -788,13 +844,16 @@ class TerrariaBot(discord.Client):
 
         elif event == "boss_awoken":
             boss = str(data.get("boss", "Jefe")).strip()
+            state.active_boss = boss
             await self.send_notice(
                 f"👁️ **¡{boss} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`.",
                 color=0xE74C3C,
             )
+            await self.refresh_panel()
 
         elif event == "boss_defeated":
             boss = str(data.get("boss", "Jefe")).strip()
+            state.active_boss = None
             state.bosses_defeated[boss] = state.bosses_defeated.get(boss, 0) + 1
             state.session_bosses.append(boss)
             boss_key = BOSS_NAME_TO_KEY.get(boss.lower())
@@ -807,10 +866,12 @@ class TerrariaBot(discord.Client):
                 f"🏆 **¡{boss} ha sido derrotado!** *(Veces: {state.bosses_defeated[boss]})*",
                 color=0xF1C40F,
             )
+            await self.refresh_panel()
 
         elif event == "world_event":
             label = str(data.get("label", "Evento especial")).strip()
             emoji = str(data.get("emoji", "⚡")).strip()
+            state.active_event = f"{emoji} {label}"
             if label not in state.session_events:
                 state.session_events.append(label)
             if "hardmode" in label.lower() or "espíritus" in label.lower():
@@ -820,6 +881,7 @@ class TerrariaBot(discord.Client):
                 state.progress["spawn_meteor"] = True
                 state.stats_dirty = True
             await self.send_notice(f"{emoji} **{label}**", color=0xE67E22)
+            await self.refresh_panel()
 
         elif event == "warning":
             text = str(data.get("message", "Aviso del servidor"))
@@ -882,6 +944,7 @@ bot = TerrariaBot()
 async def on_ready() -> None:
     log.info("Bot conectado como %s (ID: %s)", bot.user, bot.user.id if bot.user else "?")
     await bot.update_presence()
+    await bot.refresh_panel()
 
 
 @bot.tree.command(name="estado", description="Ver estado, IP, cuántos hay y quiénes juegan")
@@ -895,6 +958,8 @@ async def cmd_panel(interaction: discord.Interaction) -> None:
     msg = await interaction.original_response()
     state.panel_channel_id = interaction.channel_id
     state.panel_message_id = msg.id
+    state.stats_dirty = True
+    await bot.save_stats_to_github()
 
 
 @bot.tree.command(name="prender", description="Enciende el servidor de Terraria en GitHub Actions")
