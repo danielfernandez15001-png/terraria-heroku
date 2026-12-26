@@ -380,6 +380,7 @@ class ServerState:
         self.base_radius_y: int = 60
         self.base_mode: str = "ambos"  # ambos | radio | nombrados
         self.chest_diff_enabled: bool = False
+        self.server_metrics: Optional[dict] = None
 
     def get_coins(self, uid: str | int) -> int:
         return int(self.coins.get(str(uid), 1000))
@@ -586,6 +587,22 @@ class ServerState:
                 )
             embed.add_field(name="Muertes hoy", value=str(self.session_deaths), inline=True)
             embed.add_field(name="Actualizado", value=f"<t:{now_ts}:T>", inline=True)
+            m = self.server_metrics
+            if isinstance(m, dict):
+                ram_used_gb = m.get("ram_used_mb", 0) / 1024.0
+                ram_total_gb = max(0.1, m.get("ram_total_mb", 0) / 1024.0)
+                ram_pct = min(100.0, 100.0 * ram_used_gb / ram_total_gb)
+                t_ram = f" · Terraria `{m['terraria_ram_mb']} MB`" if m.get("terraria_ram_mb", 0) > 0 else ""
+                w_txt = f" · Mundo `{m['world_mb']:.1f} MB`" if m.get("world_mb", 0.0) > 0 else ""
+                res_val = (
+                    f"⚙️ **CPU:** `{m['cpu_pct']:.0f}%` *({m['cpu_cores']} vCPU)* · "
+                    f"🧠 **RAM:** `{ram_used_gb:.1f}/{ram_total_gb:.1f} GB` *({ram_pct:.0f}%{t_ram})*\n"
+                    f"💾 **Disco:** `{m['disk_used_gb']:.1f}/{m['disk_total_gb']:.1f} GB`{w_txt} · "
+                    f"🎮 **GPU:** `{m['gpu']}`"
+                )
+            else:
+                res_val = "⚙️ **CPU / RAM / Disco / GPU:** Esperando telemetría *(se activa en el próximo reinicio del servidor)*"
+            embed.add_field(name="🖥️ Recursos del servidor", value=res_val, inline=False)
             if self.shutdown_eta:
                 embed.add_field(name="Cierre programado", value=self.shutdown_eta, inline=False)
         else:
@@ -711,7 +728,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v9.2).")
+        log.info("Slash commands sincronizados (v9.3).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -772,6 +789,7 @@ class TerrariaBot(discord.Client):
                         state.empty_since = None
                         state.idle_shutdown_triggered = False
                         state.session_started_at = None
+                        state.server_metrics = None
                         if state.stats_dirty:
                             await self.save_stats_to_github()
                         await self.send_notice(
@@ -1875,7 +1893,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v9.2",
+                "version": "v9.3",
             }
         )
 
@@ -1949,6 +1967,7 @@ class TerrariaBot(discord.Client):
             state.empty_since = None
             state.idle_shutdown_triggered = False
             state.session_started_at = None
+            state.server_metrics = None
 
             if state.stats_dirty:
                 await self.save_stats_to_github()
@@ -2162,6 +2181,22 @@ class TerrariaBot(discord.Client):
                     await self.update_presence()
                     await self.refresh_panel()
                     await self.sync_auto_roles(announce=False)
+
+        elif event == "server_metrics":
+            first_sample = state.server_metrics is None
+            state.server_metrics = {
+                "cpu_pct": float(data.get("cpu_pct", 0.0) or 0.0),
+                "cpu_cores": int(data.get("cpu_cores", 0) or 0),
+                "ram_used_mb": int(data.get("ram_used_mb", 0) or 0),
+                "ram_total_mb": int(data.get("ram_total_mb", 0) or 0),
+                "terraria_ram_mb": int(data.get("terraria_ram_mb", 0) or 0),
+                "disk_used_gb": float(data.get("disk_used_gb", 0.0) or 0.0),
+                "disk_total_gb": float(data.get("disk_total_gb", 0.0) or 0.0),
+                "world_mb": float(data.get("world_mb", 0.0) or 0.0),
+                "gpu": str(data.get("gpu", "Sin GPU (VM CPU)"))[:80],
+            }
+            if first_sample:
+                await self.refresh_panel()
 
         elif event == "warning":
             text = str(data.get("message", "Aviso del servidor"))

@@ -17,9 +17,11 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -782,11 +784,140 @@ def sniff_loop(port: int, tracker: TerrariaStreamTracker, stop_event: threading.
         sock.close()
 
 
+def _read_proc_stat_cpu() -> tuple[int, int]:
+    """Returns (idle_plus_iowait, total) CPU jiffies from /proc/stat."""
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        line = f.readline()
+    parts = line.split()
+    vals = [int(x) for x in parts[1:9]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return idle, sum(vals)
+
+
+def collect_server_metrics(world_file: str = "") -> dict:
+    """Collects host CPU, RAM, TerrariaServer RSS, disk, world size, and GPU info."""
+    cpu_pct = 0.0
+    cpu_cores = os.cpu_count() or 1
+    try:
+        idle1, tot1 = _read_proc_stat_cpu()
+        time.sleep(0.35)
+        idle2, tot2 = _read_proc_stat_cpu()
+        dt = tot2 - tot1
+        di = idle2 - idle1
+        if dt > 0:
+            cpu_pct = round(max(0.0, min(100.0, 100.0 * (1.0 - (di / dt)))), 1)
+    except Exception:
+        pass
+
+    ram_total_mb = 0
+    ram_used_mb = 0
+    try:
+        meminfo: dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for ln in f:
+                if ":" not in ln:
+                    continue
+                k, v = ln.split(":", 1)
+                toks = v.strip().split()
+                if toks and toks[0].isdigit():
+                    meminfo[k.strip()] = int(toks[0])
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        ram_total_mb = total_kb // 1024
+        ram_used_mb = max(0, (total_kb - avail_kb) // 1024)
+    except Exception:
+        pass
+
+    terraria_rss_kb = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            comm_path = f"/proc/{entry}/comm"
+            try:
+                with open(comm_path, "r", encoding="utf-8") as f:
+                    comm = f.read().strip()
+            except OSError:
+                continue
+            if comm.startswith("TerrariaServer"):
+                status_path = f"/proc/{entry}/status"
+                try:
+                    with open(status_path, "r", encoding="utf-8") as f:
+                        for ln in f:
+                            if ln.startswith("VmRSS:"):
+                                toks = ln.split()
+                                if len(toks) >= 2 and toks[1].isdigit():
+                                    terraria_rss_kb += int(toks[1])
+                                break
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    terraria_ram_mb = terraria_rss_kb // 1024
+
+    disk_total_gb = 0.0
+    disk_used_gb = 0.0
+    try:
+        st = os.statvfs("/")
+        disk_total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 1)
+        disk_used_gb = round(((st.f_blocks - st.f_bfree) * st.f_frsize) / (1024 ** 3), 1)
+    except Exception:
+        pass
+
+    world_mb = 0.0
+    try:
+        if world_file and os.path.isfile(world_file):
+            world_mb = round(os.path.getsize(world_file) / (1024 ** 2), 2)
+    except Exception:
+        pass
+
+    gpu_label = "Sin GPU (VM CPU)"
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 4:
+                    gpu_label = f"{parts[0]} ({parts[1]}% · {parts[2]}/{parts[3]} MB)"
+                else:
+                    gpu_label = parts[0]
+        except Exception:
+            pass
+
+    return {
+        "event": "server_metrics",
+        "cpu_pct": cpu_pct,
+        "cpu_cores": cpu_cores,
+        "ram_used_mb": ram_used_mb,
+        "ram_total_mb": ram_total_mb,
+        "terraria_ram_mb": terraria_ram_mb,
+        "disk_used_gb": disk_used_gb,
+        "disk_total_gb": disk_total_gb,
+        "world_mb": world_mb,
+        "gpu": gpu_label,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Passive Terraria 1.4.6.2 loopback sniffer")
     parser.add_argument("--exe", default="", help="Path to TerrariaServer.exe for localization extraction")
     parser.add_argument("--port", type=int, default=7777, help="Terraria server TCP port")
+    parser.add_argument("--metrics", action="store_true", help="Print host/Terraria metrics JSON and exit")
+    parser.add_argument("--world", default="", help="Path to active .wld file for world size metric")
     args = parser.parse_args()
+
+    if args.metrics:
+        print(json.dumps(collect_server_metrics(args.world)))
+        return 0
 
     bot_url = os.environ.get("BOT_URL", "").strip()
     auth_secret = os.environ.get("BOT_AUTH_SECRET", "").strip()

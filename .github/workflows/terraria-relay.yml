@@ -133,6 +133,17 @@ jobs:
               -d "$payload" >/dev/null 2>&1 || true
           }
 
+          send_metrics() {
+            if [ -z "${BOT_URL}" ] || [ ! -f "scripts/terraria_sniffer.py" ]; then
+              return 0
+            fi
+            local mpayload
+            mpayload=$(python3 scripts/terraria_sniffer.py --metrics --world "$WORLD_FILE" 2>/dev/null || true)
+            if [ -n "$mpayload" ]; then
+              send_event "$mpayload"
+            fi
+          }
+
           validate_world() {
             local file="$1"
             if [ ! -f "$file" ]; then
@@ -190,7 +201,7 @@ jobs:
           maxplayers=${MAX_PLAYERS}
           port=7777
           password=${SERVER_PASSWORD}
-          secure=1
+          secure=0
           upnp=0
           EOF
 
@@ -243,6 +254,7 @@ jobs:
                 payload=$(jq -nc --arg wn "$WORLD_NAME" --arg ws "$WORLD_SIZE" --arg df "$DIFFICULTY" --arg mp "$MAX_PLAYERS" \
                   '{event:"server_started",world_name:$wn,world_size:$ws,difficulty:$df,max_players:($mp|tonumber)}')
                 send_event "$payload"
+                send_metrics &
               elif [[ "$clean_line" =~ ^(.+)\ has\ joined\.$ ]]; then
                 p="${BASH_REMATCH[1]}"
                 payload=$(jq -nc --arg p "$p" '{event:"player_join",player:$p}')
@@ -359,6 +371,7 @@ jobs:
               LAST_PLAYING_TS=$NOW_TS
               touch /tmp/terraria.playing
               echo "playing" >&3 || true
+              send_metrics &
             fi
 
             # Poll commands from Discord bot (if configured)
