@@ -29,10 +29,29 @@ from wiki_data import (
     SPANISH_TO_ENGLISH_ALIASES,
     WIKI_ENTRIES,
 )
+from game_guides import (
+    ALERT_TYPES,
+    AUTO_ROLES_CATALOG,
+    BOSS_PREP_GUIDES,
+    CLASS_META,
+    CLASS_STAGE_GEAR,
+    POTION_GUIDES,
+    PYLON_GUIDES,
+    PYLON_RULES_TEXT,
+    ROLE_BY_KEY,
+    compute_potion_craftability,
+    evaluate_achievements,
+    get_boss_combat_tip,
+    get_boss_guide,
+    get_world_stage,
+)
 from sprite_renderer import (
+    build_timelapse_gif,
     check_which_have_recipes,
+    compute_total_base_materials,
     fetch_sprites_for_chests,
     fetch_sprites_for_ids,
+    fetch_wiki_drops,
     fetch_wiki_recipes,
     get_craft_autocomplete,
     get_item_display_name,
@@ -273,13 +292,14 @@ class ServerState:
         self.session_bosses: list[str] = []
         self.session_events: list[str] = []
         self.active_boss: Optional[str] = None
+        self.active_boss_started_at: Optional[datetime] = None
         self.active_event: Optional[str] = None
 
         # Empty-server auto-shutdown timer
         self.empty_since: Optional[datetime] = None
         self.idle_shutdown_triggered: bool = False
 
-        # Persistent stats (synced to stats.json in private backup repo)
+        # Persistent stats (synced to stats.json on bot-state branch in private backup repo)
         self.deaths: dict[str, int] = {}
         self.last_death: dict[str, str] = {}
         self.best_streak_seconds: dict[str, float] = {}
@@ -295,6 +315,26 @@ class ServerState:
             "seed": "",
             "ores": [],
         }
+        # v8 persistent fields
+        self.player_links: dict[str, str] = {}
+        self.player_classes: dict[str, str] = {}
+        self.tasks: list[dict] = []
+        self.tasks_completed_by_user: dict[str, int] = {}
+        self.alert_subs: dict[str, list[str]] = {}
+        self.records: dict = {
+            "fastest_death": None,
+            "fastest_boss_kill": None,
+            "longest_session": None,
+            "most_deaths_session": None,
+            "weekly_deaths": {"week": "", "counts": {}},
+            "boss_kills_by_player": {},
+            "sessions_joined": {},
+        }
+        self.roles_enabled: bool = True
+        self.role_guild_id: Optional[int] = None
+        self.role_ids: dict[str, int] = {}
+        self.role_holders_multi: dict[str, list[str]] = {}
+
         self.stats_sha: Optional[str] = None
         self.stats_dirty: bool = False
 
@@ -312,6 +352,48 @@ class ServerState:
         self.base_radius_x: int = 100
         self.base_radius_y: int = 60
         self.base_mode: str = "ambos"  # ambos | radio | nombrados
+
+    def get_discord_id_for_player(self, name: str) -> Optional[str]:
+        target = (name or "").strip().lower()
+        for pname, uid in self.player_links.items():
+            if pname.strip().lower() == target:
+                return str(uid)
+        return None
+
+    def get_player_for_discord_id(self, uid: str | int) -> Optional[str]:
+        target = str(uid)
+        for pname, linked_uid in self.player_links.items():
+            if str(linked_uid) == target:
+                return pname
+        return None
+
+    @staticmethod
+    def current_iso_week() -> str:
+        return datetime.now(timezone.utc).strftime("%G-W%V")
+
+    def bump_weekly_death(self, player: str) -> None:
+        wk = self.current_iso_week()
+        wd = self.records.setdefault("weekly_deaths", {"week": wk, "counts": {}})
+        if wd.get("week") != wk:
+            wd["week"] = wk
+            wd["counts"] = {}
+        counts = wd.setdefault("counts", {})
+        counts[player] = int(counts.get(player, 0)) + 1
+        self.stats_dirty = True
+
+    def next_task_id(self) -> int:
+        return max((int(t.get("id", 0)) for t in self.tasks), default=0) + 1
+
+    def known_player_names(self) -> list[str]:
+        names = (
+            set(self.players)
+            | set(self.deaths.keys())
+            | set(self.playtime_seconds.keys())
+            | set(self.best_streak_seconds.keys())
+            | set(self.player_links.keys())
+            | set((self.records.get("sessions_joined") or {}).keys())
+        )
+        return sorted(n for n in names if n)
 
     def difficulty_label(self) -> str:
         return {"0": "Clásico", "1": "Experto", "2": "Maestro", "3": "Viaje"}.get(
@@ -412,6 +494,13 @@ class ServerState:
                 next_b = label
         return defeated, next_b
 
+    def next_boss_key(self) -> Optional[str]:
+        bosses = self.progress.get("bosses", {})
+        for key, _, _ in BOSS_ORDER:
+            if not bosses.get(key):
+                return key
+        return None
+
     def build_status_embed(self) -> discord.Embed:
         defeated, next_b = self.next_boss_info()
         boss_progress = f"{defeated}/{len(BOSS_ORDER)}"
@@ -468,7 +557,9 @@ class ServerState:
                 ),
                 color=0xED4245,
             )
-        embed.set_footer(text=f"Panel en vivo · Auto-apagado si está vacío {IDLE_SHUTDOWN_MINUTES} min")
+        embed.set_footer(
+            text=f"Panel en vivo (actualiza cada 1 min) · Auto-apagado si está vacío {IDLE_SHUTDOWN_MINUTES} min"
+        )
         embed.timestamp = datetime.now(timezone.utc)
         return embed
 
@@ -480,7 +571,7 @@ class ControlPanelView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Prender", style=discord.ButtonStyle.success, emoji="🟢", custom_id="panel:start")
+    @discord.ui.button(label="Prender", style=discord.ButtonStyle.success, emoji="🟢", custom_id="panel:start", row=0)
     async def btn_start(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(thinking=True, ephemeral=True)
         if state.online:
@@ -497,7 +588,7 @@ class ControlPanelView(discord.ui.View):
         else:
             await interaction.followup.send(f"❌ No pude encenderlo: {detail}", ephemeral=True)
 
-    @discord.ui.button(label="Apagar (5m)", style=discord.ButtonStyle.danger, emoji="🔴", custom_id="panel:stop")
+    @discord.ui.button(label="Apagar (5m)", style=discord.ButtonStyle.danger, emoji="🔴", custom_id="panel:stop", row=0)
     async def btn_stop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not state.online:
             await interaction.response.send_message("ℹ️ El servidor ya está apagado.", ephemeral=True)
@@ -509,7 +600,7 @@ class ControlPanelView(discord.ui.View):
         await bot.send_notice(msg, color=0xFEE75C)
         await bot.refresh_panel()
 
-    @discord.ui.button(label="Guardar", style=discord.ButtonStyle.primary, emoji="💾", custom_id="panel:save")
+    @discord.ui.button(label="Guardar", style=discord.ButtonStyle.primary, emoji="💾", custom_id="panel:save", row=0)
     async def btn_save(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not state.online:
             await interaction.response.send_message("🔴 El servidor está apagado.", ephemeral=True)
@@ -520,10 +611,32 @@ class ControlPanelView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="Estado", style=discord.ButtonStyle.secondary, emoji="📊", custom_id="panel:status")
+    @discord.ui.button(label="Refrescar", style=discord.ButtonStyle.secondary, emoji="🔄", custom_id="panel:status", row=0)
     async def btn_status(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True)
         await bot.refresh_panel()
-        await interaction.response.send_message(embed=state.build_status_embed(), ephemeral=True)
+        await interaction.followup.send(embed=state.build_status_embed(), ephemeral=True)
+
+    @discord.ui.button(label="Cofres", style=discord.ButtonStyle.secondary, emoji="📦", custom_id="panel:chests", row=1)
+    async def btn_chests(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        embed, files = await build_chests_response(state.world_name)
+        if embed is None:
+            await interaction.followup.send(str(files), ephemeral=True)
+            return
+        await interaction.followup.send(embed=embed, files=files, ephemeral=True)
+
+    @discord.ui.button(label="Próx. Jefe", style=discord.ButtonStyle.secondary, emoji="⚔️", custom_id="panel:boss", row=1)
+    async def btn_boss(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        bkey = state.next_boss_key() or "moon_lord"
+        embed, view = await build_boss_prep_response(bkey)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    @discord.ui.button(label="Tareas", style=discord.ButtonStyle.secondary, emoji="📋", custom_id="panel:tasks", row=1)
+    async def btn_tasks(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = TasksView()
+        await interaction.response.send_message(embed=build_tasks_embed(), view=view, ephemeral=True)
 
 
 class TerrariaBot(discord.Client):
@@ -535,6 +648,7 @@ class TerrariaBot(discord.Client):
         self.web_runner: Optional[web.AppRunner] = None
         self.bg_task: Optional[asyncio.Task] = None
         self.stats_lock = asyncio.Lock()
+        self.roles_lock = asyncio.Lock()
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -542,7 +656,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v7).")
+        log.info("Slash commands sincronizados (v8).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -557,6 +671,24 @@ class TerrariaBot(discord.Client):
             await self.http_session.close()
         await super().close()
 
+    def _record_session_end(self, elapsed_secs: float, deaths_count: int) -> None:
+        ls = state.records.get("longest_session")
+        if elapsed_secs > 60 and (not ls or elapsed_secs > float(ls.get("seconds", 0))):
+            state.records["longest_session"] = {
+                "seconds": round(elapsed_secs, 1),
+                "players": sorted(state.session_players),
+                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            }
+            state.stats_dirty = True
+        md = state.records.get("most_deaths_session")
+        if deaths_count > 0 and (not md or deaths_count > int(md.get("count", 0))):
+            state.records["most_deaths_session"] = {
+                "count": int(deaths_count),
+                "players": sorted(state.session_players),
+                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            }
+            state.stats_dirty = True
+
     async def background_loop(self) -> None:
         await self.wait_until_ready()
         ticks = 0
@@ -570,12 +702,16 @@ class TerrariaBot(discord.Client):
                     hb_age = (now - state.last_heartbeat).total_seconds()
                     if hb_age > 90:
                         state.flush_all_playtimes()
+                        if state.session_started_at:
+                            elapsed = (now - state.session_started_at).total_seconds()
+                            self._record_session_end(elapsed, state.session_deaths)
                         state.online = False
                         state.players_synced = False
                         state.players.clear()
                         state.player_joined_at.clear()
                         state.player_alive_since.clear()
                         state.active_boss = None
+                        state.active_boss_started_at = None
                         state.active_event = None
                         state.shutdown_eta = None
                         state.empty_since = None
@@ -589,6 +725,7 @@ class TerrariaBot(discord.Client):
                         )
                         await self.update_presence()
                         await self.refresh_panel()
+                        await self.sync_auto_roles(announce=True)
 
                 if state.online and state.players_synced and len(state.players) == 0:
                     if state.empty_since is None:
@@ -613,8 +750,10 @@ class TerrariaBot(discord.Client):
                         await self.save_stats_to_github()
                     if state.online:
                         await self.check_chest_diff()
+                        await self.sync_auto_roles(announce=True)
 
-                if ticks % 4 == 0 and state.online and state.panel_message_id:
+                # Refresh panel every 1 minute (online OR offline)
+                if ticks % 2 == 0 and state.panel_message_id:
                     await self.refresh_panel()
             except Exception as exc:
                 log.warning("Error en background_loop: %s", exc)
@@ -727,10 +866,51 @@ class TerrariaBot(discord.Client):
             if isinstance(channel, (discord.TextChannel, discord.Thread)):
                 msg = await channel.fetch_message(state.panel_message_id)
                 await msg.edit(embed=state.build_status_embed(), view=ControlPanelView())
+        except discord.NotFound:
+            state.panel_message_id = None
+            state.stats_dirty = True
+            log.info("El mensaje de panel anterior fue borrado; referencia limpiada.")
         except Exception as exc:
             log.debug("No se pudo actualizar el panel: %s", exc)
 
-    async def send_notice(self, message: str, color: int = 0x57F287) -> None:
+    async def cleanup_old_panel(
+        self,
+        old_channel_id: Optional[int],
+        old_message_id: Optional[int],
+        new_message_id: int,
+    ) -> None:
+        if not old_channel_id or not old_message_id or old_message_id == new_message_id:
+            return
+        try:
+            channel = self.get_channel(old_channel_id)
+            if channel is None:
+                channel = await self.fetch_channel(old_channel_id)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                return
+            old_msg = await channel.fetch_message(old_message_id)
+            try:
+                await old_msg.delete()
+            except discord.NotFound:
+                return
+            except Exception:
+                replaced = discord.Embed(
+                    description="⚠️ **Panel reemplazado por uno más nuevo** (mira abajo).",
+                    color=0x95A5A6,
+                )
+                await old_msg.edit(embed=replaced, view=None)
+        except Exception as exc:
+            log.debug("No se pudo limpiar panel viejo (%s): %s", old_message_id, exc)
+
+    def _alert_mention_text(self, alert_key: Optional[str]) -> str:
+        if not alert_key:
+            return ""
+        subs = state.alert_subs.get(alert_key) or []
+        clean = [str(u) for u in subs if str(u).isdigit()][:25]
+        return " ".join(f"<@{u}>" for u in clean)
+
+    async def send_notice(
+        self, message: str, color: int = 0x57F287, alert_key: Optional[str] = None
+    ) -> None:
         if not DISCORD_CHANNEL_ID:
             return
         channel = self.get_channel(DISCORD_CHANNEL_ID)
@@ -744,7 +924,15 @@ class TerrariaBot(discord.Client):
             embed = discord.Embed(
                 description=message, color=color, timestamp=datetime.now(timezone.utc)
             )
-            await channel.send(embed=embed)
+            mention = self._alert_mention_text(alert_key)
+            if mention:
+                await channel.send(
+                    content=mention,
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            else:
+                await channel.send(embed=embed)
 
     # --- GitHub Persistence Helpers ---
     async def load_stats_from_github(self) -> None:
@@ -805,6 +993,51 @@ class TerrariaBot(discord.Client):
                     state.base_radius_y = int(parsed["base_radius_y"])
                 if parsed.get("base_mode") in ("ambos", "radio", "nombrados"):
                     state.base_mode = str(parsed["base_mode"])
+                # v8 fields
+                if isinstance(parsed.get("player_links"), dict):
+                    state.player_links = {
+                        str(k): str(v) for k, v in parsed["player_links"].items() if k and v
+                    }
+                if isinstance(parsed.get("player_classes"), dict):
+                    state.player_classes = {
+                        str(k): str(v)
+                        for k, v in parsed["player_classes"].items()
+                        if v in CLASS_META
+                    }
+                if isinstance(parsed.get("tasks"), list):
+                    state.tasks = [t for t in parsed["tasks"] if isinstance(t, dict) and t.get("text")]
+                if isinstance(parsed.get("tasks_completed_by_user"), dict):
+                    state.tasks_completed_by_user = {
+                        str(k): int(v) for k, v in parsed["tasks_completed_by_user"].items()
+                    }
+                if isinstance(parsed.get("alert_subs"), dict):
+                    state.alert_subs = {
+                        str(k): [str(u) for u in vals if str(u).isdigit()]
+                        for k, vals in parsed["alert_subs"].items()
+                        if isinstance(vals, list)
+                    }
+                if isinstance(parsed.get("records"), dict):
+                    state.records.update(parsed["records"])
+                    if not isinstance(state.records.get("weekly_deaths"), dict):
+                        state.records["weekly_deaths"] = {"week": "", "counts": {}}
+                    if not isinstance(state.records.get("boss_kills_by_player"), dict):
+                        state.records["boss_kills_by_player"] = {}
+                    if not isinstance(state.records.get("sessions_joined"), dict):
+                        state.records["sessions_joined"] = {}
+                if "roles_enabled" in parsed:
+                    state.roles_enabled = bool(parsed["roles_enabled"])
+                if parsed.get("role_guild_id"):
+                    state.role_guild_id = int(parsed["role_guild_id"])
+                if isinstance(parsed.get("role_ids"), dict):
+                    state.role_ids = {
+                        str(k): int(v) for k, v in parsed["role_ids"].items() if str(v).isdigit()
+                    }
+                if isinstance(parsed.get("role_holders_multi"), dict):
+                    state.role_holders_multi = {
+                        str(k): [str(u) for u in vals if str(u).isdigit()]
+                        for k, vals in parsed["role_holders_multi"].items()
+                        if isinstance(vals, list)
+                    }
                 log.info(
                     "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
                     BACKUP_REPO,
@@ -859,6 +1092,16 @@ class TerrariaBot(discord.Client):
                 "base_radius_x": state.base_radius_x,
                 "base_radius_y": state.base_radius_y,
                 "base_mode": state.base_mode,
+                "player_links": state.player_links,
+                "player_classes": state.player_classes,
+                "tasks": state.tasks,
+                "tasks_completed_by_user": state.tasks_completed_by_user,
+                "alert_subs": state.alert_subs,
+                "records": state.records,
+                "roles_enabled": state.roles_enabled,
+                "role_guild_id": state.role_guild_id,
+                "role_ids": state.role_ids,
+                "role_holders_multi": state.role_holders_multi,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             encoded = base64.b64encode(
@@ -894,6 +1137,361 @@ class TerrariaBot(discord.Client):
                 except Exception as exc:
                     log.warning("No se pudieron guardar stats en GitHub: %s", exc)
                     return
+
+    # --- v8 Auto-Roles Engine (17 roles) ---
+    async def resolve_role_guild(self, explicit_guild: Optional[discord.Guild] = None) -> Optional[discord.Guild]:
+        if explicit_guild is not None:
+            return explicit_guild
+        if state.role_guild_id:
+            g = self.get_guild(state.role_guild_id)
+            if g is not None:
+                return g
+        for cid in (DISCORD_CHANNEL_ID, state.panel_channel_id):
+            if not cid:
+                continue
+            ch = self.get_channel(cid)
+            if ch is None:
+                try:
+                    ch = await self.fetch_channel(cid)
+                except Exception:
+                    ch = None
+            if ch is not None and getattr(ch, "guild", None) is not None:
+                return ch.guild
+        return self.guilds[0] if self.guilds else None
+
+    def _compute_desired_roles(self) -> tuple[dict[str, set[str]], dict[str, str]]:
+        desired: dict[str, set[str]] = {r["key"]: set() for r in AUTO_ROLES_CATALOG}
+        reasons: dict[str, str] = {}
+
+        # Gather linked players: list of (player_name, discord_uid)
+        linked_pairs: list[tuple[str, str]] = [
+            (pname, str(uid)) for pname, uid in state.player_links.items() if pname and str(uid).isdigit()
+        ]
+        if linked_pairs:
+            # 1. most_deaths
+            with_deaths = [
+                (state.deaths.get(p, 0), state.current_playtime(p), p, u)
+                for p, u in linked_pairs
+                if state.deaths.get(p, 0) > 0
+            ]
+            if with_deaths:
+                with_deaths.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                cnt, _, pname, uid = with_deaths[0]
+                desired["most_deaths"].add(uid)
+                reasons["most_deaths"] = f"{pname} · {cnt} muertes"
+
+            # 2. least_deaths (min 15 min played = 900s; tie-break higher playtime)
+            eligible_alive = [
+                (state.deaths.get(p, 0), -state.current_playtime(p), p, u)
+                for p, u in linked_pairs
+                if state.current_playtime(p) >= 900
+            ]
+            if eligible_alive:
+                eligible_alive.sort(key=lambda t: (t[0], t[1]))
+                cnt, neg_pt, pname, uid = eligible_alive[0]
+                desired["least_deaths"].add(uid)
+                reasons["least_deaths"] = f"{pname} · {cnt} muertes en {format_duration(-neg_pt)}"
+
+            # 3. best_streak (min 10 min = 600s)
+            streaks = [
+                (max(state.best_streak_seconds.get(p, 0.0), state.current_streak(p)), p, u)
+                for p, u in linked_pairs
+            ]
+            streaks = [t for t in streaks if t[0] >= 600]
+            if streaks:
+                streaks.sort(key=lambda t: t[0], reverse=True)
+                sec, pname, uid = streaks[0]
+                desired["best_streak"].add(uid)
+                reasons["best_streak"] = f"{pname} · {format_duration(sec)} sin morir"
+
+            # 4. most_playtime (min 15 min = 900s)
+            times = [(state.current_playtime(p), p, u) for p, u in linked_pairs]
+            times = [t for t in times if t[0] >= 900]
+            if times:
+                times.sort(key=lambda t: t[0], reverse=True)
+                sec, pname, uid = times[0]
+                desired["most_playtime"].add(uid)
+                reasons["most_playtime"] = f"{pname} · {format_duration(sec)}"
+
+            # 5. weekly_deaths
+            wd = state.records.get("weekly_deaths") or {}
+            if wd.get("week") == state.current_iso_week():
+                wcounts = wd.get("counts") or {}
+                wc = [
+                    (int(wcounts.get(p, 0)), p, u)
+                    for p, u in linked_pairs
+                    if int(wcounts.get(p, 0)) >= 1
+                ]
+                if wc:
+                    wc.sort(key=lambda t: t[0], reverse=True)
+                    cnt, pname, uid = wc[0]
+                    desired["weekly_deaths"].add(uid)
+                    reasons["weekly_deaths"] = f"{pname} · {cnt} esta semana"
+
+            # 6. fastest_death
+            fd = state.records.get("fastest_death")
+            if isinstance(fd, dict) and fd.get("player"):
+                fd_uid = state.get_discord_id_for_player(str(fd["player"]))
+                if fd_uid:
+                    desired["fastest_death"].add(fd_uid)
+                    reasons["fastest_death"] = f"{fd['player']} · en {format_duration(float(fd.get('seconds', 0)))}"
+
+            # 7. boss_slayer
+            bkp = state.records.get("boss_kills_by_player") or {}
+            bc = [
+                (int(bkp.get(p, 0)), p, u)
+                for p, u in linked_pairs
+                if int(bkp.get(p, 0)) >= 1
+            ]
+            if bc:
+                bc.sort(key=lambda t: t[0], reverse=True)
+                cnt, pname, uid = bc[0]
+                desired["boss_slayer"].add(uid)
+                reasons["boss_slayer"] = f"{pname} · {cnt} jefes"
+
+            # 9. playing_now (live status)
+            for p, u in linked_pairs:
+                if p in state.players:
+                    desired["playing_now"].add(u)
+
+            # Milestones based on game stats
+            moon_done = bool((state.progress.get("bosses") or {}).get("moon_lord"))
+            for p, u in linked_pairs:
+                pt = state.current_playtime(p)
+                st = max(state.best_streak_seconds.get(p, 0.0), state.current_streak(p))
+                if pt >= 36000:
+                    desired["veteran_10h"].add(u)
+                if st >= 3600:
+                    desired["survivor_1h"].add(u)
+                if moon_done and pt > 0:
+                    desired["master_slayer"].add(u)
+
+        # 8. task_mvp (by Discord user ID, no link needed)
+        tc_items = [
+            (int(cnt), str(uid))
+            for uid, cnt in state.tasks_completed_by_user.items()
+            if int(cnt) >= 1 and str(uid).isdigit()
+        ]
+        if tc_items:
+            tc_items.sort(key=lambda t: t[0], reverse=True)
+            cnt, uid = tc_items[0]
+            desired["task_mvp"].add(uid)
+            reasons["task_mvp"] = f"{cnt} tarea(s) completadas"
+
+        # 10-13. Interactive Class roles
+        for uid, cls_key in state.player_classes.items():
+            cmeta = CLASS_META.get(cls_key)
+            if cmeta and str(uid).isdigit():
+                desired[cmeta["role_key"]].add(str(uid))
+
+        # 17. craft_master (10+ pieces checked in /crafteo)
+        for uid, vals in state.user_craft_owned.items():
+            if str(uid).isdigit() and len(vals) >= 10:
+                desired["craft_master"].add(str(uid))
+
+        return desired, reasons
+
+    async def sync_auto_roles(
+        self,
+        guild: Optional[discord.Guild] = None,
+        announce: bool = True,
+        create_missing: bool = False,
+    ) -> tuple[bool, str]:
+        if not state.roles_enabled and not create_missing:
+            return False, "Los roles automáticos están en pausa."
+        if not self.is_ready():
+            return False, "Bot aún iniciando."
+
+        async with self.roles_lock:
+            target_guild = await self.resolve_role_guild(guild)
+            if target_guild is None:
+                return False, "No encontré el servidor de Discord todavía."
+            if state.role_guild_id != target_guild.id:
+                state.role_guild_id = target_guild.id
+                state.stats_dirty = True
+
+            me = target_guild.me
+            if me is None and self.user is not None:
+                try:
+                    me = await target_guild.fetch_member(self.user.id)
+                except Exception:
+                    me = None
+            if me is None or not me.guild_permissions.manage_roles:
+                return False, "Falta el permiso **Administrar roles** en el rol `Terraria cuevi`."
+
+            desired, reasons = self._compute_desired_roles()
+            announcements: list[tuple[str, int]] = []
+            changes_made = 0
+            blocked_roles: list[str] = []
+
+            for rdef in AUTO_ROLES_CATALOG:
+                rk = rdef["key"]
+                rname = rdef["name"]
+                new_uids = desired.get(rk, set())
+                prev_uids = set(state.role_holders_multi.get(rk, []))
+
+                role: Optional[discord.Role] = None
+                saved_id = state.role_ids.get(rk)
+                if saved_id:
+                    role = target_guild.get_role(int(saved_id))
+                if role is None:
+                    role = discord.utils.get(target_guild.roles, name=rname)
+                    if role is not None and state.role_ids.get(rk) != role.id:
+                        state.role_ids[rk] = role.id
+                        state.stats_dirty = True
+
+                if role is None and (new_uids or create_missing):
+                    try:
+                        role = await target_guild.create_role(
+                            name=rname,
+                            colour=discord.Colour(int(rdef["color"])),
+                            hoist=bool(rdef.get("hoist", False)),
+                            mentionable=False,
+                            reason="Terraria Bot v8: roles automáticos",
+                        )
+                        state.role_ids[rk] = role.id
+                        state.stats_dirty = True
+                    except Exception as exc:
+                        log.warning("No se pudo crear rol %s: %s", rname, exc)
+                        blocked_roles.append(rname)
+                        continue
+
+                if role is None:
+                    continue
+
+                if role >= me.top_role:
+                    blocked_roles.append(rname)
+                    continue
+
+                to_add = new_uids - prev_uids
+                to_rem = prev_uids - new_uids
+                final_uids = set(prev_uids)
+
+                for uid in to_rem:
+                    try:
+                        member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
+                        if role in member.roles:
+                            await member.remove_roles(role, reason="Terraria Bot v8: actualización de roles")
+                            changes_made += 1
+                        final_uids.discard(uid)
+                    except discord.NotFound:
+                        final_uids.discard(uid)
+                    except Exception as exc:
+                        log.debug("No pude quitar rol %s a %s: %s", rname, uid, exc)
+
+                for uid in to_add:
+                    try:
+                        member = target_guild.get_member(int(uid)) or await target_guild.fetch_member(int(uid))
+                        if role not in member.roles:
+                            await member.add_roles(role, reason="Terraria Bot v8: actualización de roles")
+                            changes_made += 1
+                        final_uids.add(uid)
+                    except discord.NotFound:
+                        continue
+                    except Exception as exc:
+                        log.debug("No pude dar rol %s a %s: %s", rname, uid, exc)
+
+                if sorted(final_uids) != sorted(prev_uids):
+                    state.role_holders_multi[rk] = sorted(final_uids)
+                    state.stats_dirty = True
+
+                # Crown transfer announcements
+                if announce and rdef["category"] == "crown" and len(new_uids) == 1:
+                    new_uid = next(iter(new_uids))
+                    old_uid = next(iter(prev_uids), None)
+                    if new_uid != old_uid and new_uid in final_uids:
+                        rsn = reasons.get(rk, "")
+                        rsn_txt = f" *({rsn})*" if rsn else ""
+                        if old_uid:
+                            msg = (
+                                f"👑 **¡Cambio de corona!** <@{new_uid}> le quitó el rol **{rname}** "
+                                f"a <@{old_uid}>{rsn_txt}."
+                            )
+                        else:
+                            msg = f"👑 **¡Nuevo titular!** <@{new_uid}> ganó el rol **{rname}**{rsn_txt}."
+                        announcements.append((msg, int(rdef["color"])))
+
+            if state.stats_dirty:
+                asyncio.create_task(self.save_stats_to_github())
+
+            for msg, color in announcements:
+                await self.send_notice(msg, color=color, alert_key="role_change")
+
+            if blocked_roles:
+                return True, (
+                    f"Sincronizado ({changes_made} cambio(s)), pero el rol `Terraria cuevi` "
+                    f"está debajo de: {', '.join(blocked_roles[:5])}."
+                )
+            return True, f"Roles sincronizados correctamente ({changes_made} cambio(s))."
+
+    # --- v8 Timelapse Helpers (STRICTLY on bot-state branch) ---
+    async def list_timelapse_frames(self, world_name: Optional[str] = None) -> list[dict]:
+        if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
+            return []
+        stem = (world_name or state.world_name).removesuffix(".wld").strip() or "Maestro"
+        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/timelapse/{quote(stem)}?ref={STATS_BRANCH}"
+        try:
+            async with self.http_session.get(url, headers=github_headers()) as resp:
+                if resp.status != 200:
+                    return []
+                items = await resp.json()
+                if not isinstance(items, list):
+                    return []
+                pngs = [it for it in items if str(it.get("name", "")).endswith(".png")]
+                pngs.sort(key=lambda it: str(it.get("name", "")))
+                return pngs
+        except Exception as exc:
+            log.debug("list_timelapse_frames falló: %s", exc)
+            return []
+
+    async def capture_timelapse_frame(
+        self, world_name: Optional[str] = None, delay_secs: int = 0
+    ) -> tuple[bool, str]:
+        if delay_secs > 0:
+            await asyncio.sleep(delay_secs)
+        if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
+            return False, "Faltan credenciales de GitHub."
+        stem = (world_name or state.world_name).removesuffix(".wld").strip() or "Maestro"
+        filename = f"{stem}.wld"
+        data, err = await self.download_world_bytes(filename)
+        if not data:
+            return False, err
+        png_bytes = await asyncio.to_thread(render_world_map_png, data, 600)
+        if not png_bytes:
+            return False, f"No pude renderizar el mapa de `{filename}`."
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        path = f"timelapse/{stem}/frame_{ts}.png"
+        url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(path, safe='/')}"
+        body = {
+            "message": f"Timelapse frame {stem} {ts}",
+            "content": base64.b64encode(png_bytes).decode("ascii"),
+            "branch": STATS_BRANCH,
+        }
+        try:
+            async with self.http_session.put(url, headers=github_headers(), json=body) as resp:
+                if resp.status not in (200, 201):
+                    txt = await resp.text()
+                    return False, f"Error subiendo captura ({resp.status}): {txt[:150]}"
+        except Exception as exc:
+            return False, f"Error subiendo captura: {exc}"
+
+        # Keep at most 25 frames on bot-state to stay lightweight
+        try:
+            frames = await self.list_timelapse_frames(stem)
+            while len(frames) > 25:
+                oldest = frames.pop(0)
+                del_url = f"https://api.github.com/repos/{BACKUP_REPO}/contents/{quote(oldest['path'], safe='/')}"
+                del_body = {
+                    "message": f"Prune old timelapse frame {oldest['name']}",
+                    "sha": oldest["sha"],
+                    "branch": STATS_BRANCH,
+                }
+                async with self.http_session.delete(del_url, headers=github_headers(), json=del_body):
+                    pass
+        except Exception:
+            pass
+        return True, f"Captura guardada en `bot-state/{path}`."
 
     async def download_world_bytes(self, filename: str) -> tuple[Optional[bytes], str]:
         if not GITHUB_TOKEN or not BACKUP_REPO or not self.http_session:
@@ -1008,7 +1606,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v7",
+                "version": "v8",
             }
         )
 
@@ -1040,6 +1638,7 @@ class TerrariaBot(discord.Client):
             state.session_bosses.clear()
             state.session_events.clear()
             state.active_boss = None
+            state.active_boss_started_at = None
             state.active_event = None
             state.world_name = str(data.get("world_name", state.world_name))
             state.world_size = str(data.get("world_size", state.world_size))
@@ -1051,6 +1650,7 @@ class TerrariaBot(discord.Client):
                 f"Mundo: {state.world_label()} ({state.size_label()} · {state.difficulty_label()})\n"
                 f"Capacidad: **0/{state.max_players}**",
                 color=0x57F287,
+                alert_key="server_on",
             )
             await self.update_presence()
             await self.refresh_panel()
@@ -1059,9 +1659,9 @@ class TerrariaBot(discord.Client):
             state.flush_all_playtimes()
             duration_str = "—"
             if state.session_started_at:
-                duration_str = format_duration(
-                    (datetime.now(timezone.utc) - state.session_started_at).total_seconds()
-                )
+                elapsed_secs = (datetime.now(timezone.utc) - state.session_started_at).total_seconds()
+                duration_str = format_duration(elapsed_secs)
+                self._record_session_end(elapsed_secs, state.session_deaths)
             players_str = ", ".join(sorted(state.session_players)) if state.session_players else "Ninguno"
             bosses_str = ", ".join(state.session_bosses) if state.session_bosses else "Ninguno"
             events_str = ", ".join(state.session_events) if state.session_events else "Ninguno"
@@ -1072,6 +1672,9 @@ class TerrariaBot(discord.Client):
             state.players.clear()
             state.player_joined_at.clear()
             state.player_alive_since.clear()
+            state.active_boss = None
+            state.active_boss_started_at = None
+            state.active_event = None
             state.shutdown_eta = None
             state.empty_since = None
             state.idle_shutdown_triggered = False
@@ -1093,6 +1696,8 @@ class TerrariaBot(discord.Client):
             )
             await self.update_presence()
             await self.refresh_panel()
+            await self.sync_auto_roles(announce=True)
+            asyncio.create_task(self.capture_timelapse_frame(state.world_name, delay_secs=15))
 
         elif event == "player_join":
             player = str(data.get("player", "Jugador")).strip()
@@ -1104,12 +1709,16 @@ class TerrariaBot(discord.Client):
             state.player_alive_since[player] = now
             state.empty_since = None
             state.idle_shutdown_triggered = False
+            sj = state.records.setdefault("sessions_joined", {})
+            sj[player] = int(sj.get(player, 0)) + 1
+            state.stats_dirty = True
             await self.send_notice(
                 f"➡️ **{player}** entró al mundo (**{len(state.players)}/{state.max_players}**)",
                 color=0x3498DB,
             )
             await self.update_presence()
             await self.refresh_panel()
+            await self.sync_auto_roles(announce=False)
 
         elif event == "player_leave":
             player = str(data.get("player", "Jugador")).strip()
@@ -1124,6 +1733,7 @@ class TerrariaBot(discord.Client):
             )
             await self.update_presence()
             await self.refresh_panel()
+            await self.sync_auto_roles(announce=True)
 
         elif event == "player_death":
             player = str(data.get("player", "Jugador")).strip()
@@ -1133,29 +1743,60 @@ class TerrariaBot(discord.Client):
             state.deaths[player] = state.deaths.get(player, 0) + 1
             state.last_death[player] = es_msg[:120]
             state.session_deaths += 1
+            state.bump_weekly_death(player)
+            joined = state.player_joined_at.get(player)
+            if joined is not None:
+                since_join = max(0.0, (now - joined).total_seconds())
+                fd = state.records.get("fastest_death")
+                if not fd or since_join < float(fd.get("seconds", 1e9)):
+                    state.records["fastest_death"] = {
+                        "player": player,
+                        "seconds": round(since_join, 1),
+                        "cause": es_msg[:100],
+                        "date": now.strftime("%Y-%m-%d"),
+                    }
             state.stats_dirty = True
             await self.send_notice(
                 f"💀 **{es_msg}** *(Total de {player}: {state.deaths[player]})*",
                 color=0x992D22,
             )
             await self.refresh_panel()
+            await self.sync_auto_roles(announce=True)
 
         elif event == "boss_awoken":
             boss = str(data.get("boss", "Jefe")).strip()
             boss_es = translate_boss_name(boss)
             state.active_boss = boss_es
-            await self.send_notice(
-                f"👁️ **¡{boss_es} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`.",
-                color=0xE74C3C,
-            )
+            state.active_boss_started_at = now
+            tip = get_boss_combat_tip(boss)
+            notice = f"👁️ **¡{boss_es} ha despertado!** Entren a ayudar en `{SERVER_ADDRESS}`."
+            if tip:
+                notice += f"\n\n🛡️ **Tip Modo Maestro:** {tip}"
+            await self.send_notice(notice, color=0xE74C3C, alert_key="boss")
             await self.refresh_panel()
 
         elif event == "boss_defeated":
             boss = str(data.get("boss", "Jefe")).strip()
             boss_es = translate_boss_name(boss)
+            fight_txt = ""
+            if state.active_boss_started_at is not None:
+                fight_secs = max(1.0, (now - state.active_boss_started_at).total_seconds())
+                fight_txt = f" en **{format_duration(fight_secs)}**"
+                fb = state.records.get("fastest_boss_kill")
+                if not fb or fight_secs < float(fb.get("seconds", 1e9)):
+                    state.records["fastest_boss_kill"] = {
+                        "boss": boss_es,
+                        "seconds": round(fight_secs, 1),
+                        "players": sorted(state.players),
+                        "date": now.strftime("%Y-%m-%d"),
+                    }
             state.active_boss = None
+            state.active_boss_started_at = None
             state.bosses_defeated[boss_es] = state.bosses_defeated.get(boss_es, 0) + 1
             state.session_bosses.append(boss_es)
+            bkp = state.records.setdefault("boss_kills_by_player", {})
+            for p in state.players:
+                bkp[p] = int(bkp.get(p, 0)) + 1
             boss_key = BOSS_NAME_TO_KEY.get(boss.lower())
             if boss_key:
                 state.progress.setdefault("bosses", {})[boss_key] = True
@@ -1163,10 +1804,11 @@ class TerrariaBot(discord.Client):
                     state.progress["hardmode"] = True
             state.stats_dirty = True
             await self.send_notice(
-                f"🏆 **¡{boss_es} ha sido derrotado!** *(Veces: {state.bosses_defeated[boss_es]})*",
+                f"🏆 **¡{boss_es} ha sido derrotado{fight_txt}!** *(Veces: {state.bosses_defeated[boss_es]})*",
                 color=0xF1C40F,
             )
             await self.refresh_panel()
+            await self.sync_auto_roles(announce=True)
 
         elif event == "world_event":
             label = str(data.get("label", "Evento especial")).strip()
@@ -1180,7 +1822,7 @@ class TerrariaBot(discord.Client):
             if "meteorito" in label.lower():
                 state.progress["spawn_meteor"] = True
                 state.stats_dirty = True
-            await self.send_notice(f"{emoji} **{label}**", color=0xE67E22)
+            await self.send_notice(f"{emoji} **{label}**", color=0xE67E22, alert_key="event")
             await self.refresh_panel()
 
         elif event == "npc_arrived":
@@ -1206,7 +1848,16 @@ class TerrariaBot(discord.Client):
                     )
                     if sprite_url:
                         embed.set_thumbnail(url=sprite_url)
-                    await channel.send(embed=embed)
+                    akey = "merchant" if "traveling merchant" in npc_raw.lower() else "npc"
+                    mention = self._alert_mention_text(akey)
+                    if mention:
+                        await channel.send(
+                            content=mention,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                    else:
+                        await channel.send(embed=embed)
 
         elif event == "players_sync":
             raw_list = data.get("players", [])
@@ -1231,6 +1882,7 @@ class TerrariaBot(discord.Client):
                 if changed:
                     await self.update_presence()
                     await self.refresh_panel()
+                    await self.sync_auto_roles(announce=False)
 
         elif event == "warning":
             text = str(data.get("message", "Aviso del servidor"))
@@ -1295,6 +1947,7 @@ async def on_ready() -> None:
     log.info("Bot conectado como %s (ID: %s)", bot.user, bot.user.id if bot.user else "?")
     await bot.update_presence()
     await bot.refresh_panel()
+    asyncio.create_task(bot.sync_auto_roles(announce=False))
 
 
 @bot.tree.command(name="estado", description="Ver estado, IP, cuántos hay y quiénes juegan")
@@ -1302,13 +1955,21 @@ async def cmd_estado(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=state.build_status_embed())
 
 
-@bot.tree.command(name="panel", description="Publica un panel con botones (Prender, Apagar, Guardar, Estado)")
+@bot.tree.command(
+    name="panel",
+    description="Publica el panel en vivo (se actualiza cada 1 min y reemplaza paneles viejos)",
+)
 async def cmd_panel(interaction: discord.Interaction) -> None:
+    old_ch_id = state.panel_channel_id
+    old_msg_id = state.panel_message_id
     await interaction.response.send_message(embed=state.build_status_embed(), view=ControlPanelView())
     msg = await interaction.original_response()
     state.panel_channel_id = interaction.channel_id
     state.panel_message_id = msg.id
+    if interaction.guild_id:
+        state.role_guild_id = interaction.guild_id
     state.stats_dirty = True
+    asyncio.create_task(bot.cleanup_old_panel(old_ch_id, old_msg_id, msg.id))
     asyncio.create_task(bot.save_stats_to_github())
 
 
@@ -1744,23 +2405,18 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
     await interaction.followup.send(embed=embed, view=view if wiki_page else discord.utils.MISSING)
 
 
-@bot.tree.command(name="cofres", description="Muestra fotos tipo inventario de los cofres de la base (sin spoilers)")
-@app_commands.describe(mundo="Nombre del mundo (por defecto: el actual)")
-async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = None) -> None:
-    await interaction.response.defer(thinking=True)
-    target = mundo or state.world_name
+async def build_chests_response(world_name: Optional[str] = None) -> tuple[Optional[discord.Embed], list[discord.File] | str]:
+    target = world_name or state.world_name
     filename = target if target.endswith(".wld") else f"{target}.wld"
     data, err = await bot.download_world_bytes(filename)
     if not data:
-        await interaction.followup.send(f"❌ {err}")
-        return
+        return None, f"❌ {err}"
     chests, filter_desc = await bot.get_base_chests(data)
     if not chests:
-        await interaction.followup.send(
+        return None, (
             f"🧰 No encontré cofres en la base de `{filename}` ({filter_desc}).\n"
             "Ajusta el radio o modo con **`/base`**."
         )
-        return
 
     non_empty = [c for c in chests if c.get("items")]
     named = [c for c in non_empty if c.get("name")]
@@ -1792,7 +2448,18 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
         color=0xE67E22,
     )
     embed.set_footer(text=f"Filtro sin spoilers: {filter_desc} · /base para cambiar")
-    await interaction.followup.send(embed=embed, files=files)
+    return embed, files
+
+
+@bot.tree.command(name="cofres", description="Muestra fotos tipo inventario de los cofres de la base (sin spoilers)")
+@app_commands.describe(mundo="Nombre del mundo (por defecto: el actual)")
+async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = None) -> None:
+    await interaction.response.defer(thinking=True)
+    embed, files_or_err = await build_chests_response(mundo)
+    if embed is None:
+        await interaction.followup.send(str(files_or_err))
+        return
+    await interaction.followup.send(embed=embed, files=files_or_err)
 
 
 @bot.tree.command(name="buscar-item", description="Busca un ítem en español (o ID) en los cofres de la base")
@@ -2304,6 +2971,1029 @@ async def cmd_base(
         color=0x57F287 if changed else 0x3498DB,
     )
     await interaction.followup.send(embed=embed)
+
+
+# ============================================================================
+# v8 FEATURES: Guides, Materials, Drops, Tasks, Potions, Records, Alerts,
+# Timelapse GIF, Account Linking & 17 Auto/Interactive Discord Roles
+# ============================================================================
+
+
+async def _known_player_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    q = current.lower().strip()
+    names = state.known_player_names()
+    return [
+        app_commands.Choice(name=n[:100], value=n[:100])
+        for n in names
+        if not q or q in n.lower()
+    ][:25]
+
+
+# --- 1. /preparar-jefe ---
+async def build_boss_prep_response(boss_key: str) -> tuple[discord.Embed, discord.ui.View]:
+    is_crimson = "carm" in (state.progress.get("evil") or "").lower()
+    guide = get_boss_guide(boss_key, is_crimson=is_crimson)
+    base_totals, filter_desc, chest_cnt = await _load_base_totals_for_world(state.world_name)
+    defeated = bool((state.progress.get("bosses") or {}).get(boss_key))
+    st_txt = "✅ **Ya derrotado en este mundo**" if defeated else "⬜ **Pendiente en este mundo**"
+
+    summon_lines = [guide["summon_text"]]
+    for sid in guide.get("summon_ids") or []:
+        qty = base_totals.get(int(sid), 0)
+        mark = "✅" if qty > 0 else "⬜"
+        summon_lines.append(f"{mark} **{item_label(int(sid))}**: `{qty}×` en base")
+
+    pot_lines: list[str] = []
+    for pid in guide.get("potion_ids") or []:
+        qty = base_totals.get(int(pid), 0)
+        mark = "✅" if qty > 0 else "⬜"
+        pot_lines.append(f"{mark} {item_label(int(pid))} — `{qty}×`")
+
+    embed = discord.Embed(
+        title=f"⚔️ Preparación: {guide['title']}",
+        description=f"{st_txt}\n\n**🛡️ Tip Modo Maestro:** {guide['master_tip']}",
+        color=0x57F287 if defeated else 0xE74C3C,
+    )
+    embed.add_field(name="🔔 Invocación", value="\n".join(summon_lines)[:1024], inline=False)
+    embed.add_field(name="🏟️ Arena recomendada", value=guide["arena"][:1024], inline=False)
+    embed.add_field(
+        name="🧪 Pociones recomendadas (cofres de la base)",
+        value="\n".join(pot_lines)[:1024] if pot_lines else "—",
+        inline=False,
+    )
+    embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · /preparar-jefe")
+
+    wiki_page = guide.get("wiki_page") or ""
+    view = discord.ui.View()
+    if wiki_page:
+        view.add_item(
+            discord.ui.Button(
+                label="Guía en Terraria Wiki (ES)",
+                emoji="📖",
+                style=discord.ButtonStyle.link,
+                url=wiki_page_url_es(wiki_page),
+            )
+        )
+        fname = f"{wiki_page}.png"
+        resolved = await resolve_wiki_image_urls(bot.http_session, [fname])
+        if fname in resolved:
+            embed.set_thumbnail(url=resolved[fname])
+    return embed, view
+
+
+async def _boss_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    q = current.lower().strip()
+    out: list[app_commands.Choice[str]] = []
+    for key, label, stage in BOSS_ORDER:
+        tag = "Pre-HM" if stage == "pre" else "HM"
+        disp = f"{label} ({tag})"
+        if not q or q in key.lower() or q in disp.lower():
+            out.append(app_commands.Choice(name=disp[:100], value=key))
+    return out[:25]
+
+
+@bot.tree.command(
+    name="preparar-jefe",
+    description="Guía del próximo jefe + revisa tus cofres de la base por invocadores y pociones",
+)
+@app_commands.describe(jefe="Jefe específico (vacío = próximo jefe del mundo)")
+@app_commands.autocomplete(jefe=_boss_autocomplete)
+async def cmd_preparar_jefe(interaction: discord.Interaction, jefe: Optional[str] = None) -> None:
+    await interaction.response.defer(thinking=True)
+    if jefe and jefe in BOSS_PREP_GUIDES:
+        bkey = jefe
+    elif jefe:
+        q = jefe.lower().strip()
+        bkey = next(
+            (k for k, lbl, _ in BOSS_ORDER if q in k.lower() or q in lbl.lower()),
+            state.next_boss_key() or "moon_lord",
+        )
+    else:
+        bkey = state.next_boss_key() or "moon_lord"
+    embed, view = await build_boss_prep_response(bkey)
+    await interaction.followup.send(embed=embed, view=view)
+
+
+# --- 2. /clase ---
+def build_class_embed(user: discord.abc.User, cls_key: str) -> discord.Embed:
+    stage_key, stage_label = get_world_stage(state.progress)
+    if cls_key == "team":
+        lines: list[str] = []
+        if state.player_classes:
+            for uid, ckey in sorted(state.player_classes.items(), key=lambda x: x[1]):
+                cm = CLASS_META.get(ckey)
+                if not cm:
+                    continue
+                pname = state.get_player_for_discord_id(uid)
+                ptag = f" (`{pname}`)" if pname else ""
+                lines.append(f"• <@{uid}>{ptag} — **{cm['label']}**")
+        embed = discord.Embed(
+            title=f"👥 Clases del equipo ({len(lines)})",
+            description="\n".join(lines) if lines else "Todavía nadie eligió clase. Pulsa un botón abajo.",
+            color=0x3498DB,
+        )
+        embed.set_footer(text=f"Etapa actual del mundo: {stage_label} · /clase")
+        return embed
+
+    meta = CLASS_META.get(cls_key, CLASS_META["melee"])
+    gear = CLASS_STAGE_GEAR.get(stage_key, CLASS_STAGE_GEAR["pre_boss"])[meta["key"]]
+    embed = discord.Embed(
+        title=f"{meta['label']} — Equipo recomendado",
+        description=f"{meta['summary']}\n\n**📍 Etapa detectada:** `{stage_label}`",
+        color=int(meta["color"]),
+    )
+    embed.add_field(name="🛡️ Armadura", value=gear["armor"], inline=False)
+    embed.add_field(name="⚔️ Armas clave", value=gear["weapons"], inline=False)
+    embed.add_field(name="💍 Accesorios recomendados", value=gear["accessories"], inline=False)
+    embed.set_footer(text=f"Seleccionada por {user.display_name} · Asigna el rol {meta['label']} en Discord")
+    return embed
+
+
+class ClassSelectorView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=600)
+
+    async def _pick_class(self, interaction: discord.Interaction, cls_key: str) -> None:
+        await interaction.response.defer()
+        if cls_key != "team":
+            state.player_classes[str(interaction.user.id)] = cls_key
+            state.stats_dirty = True
+            asyncio.create_task(bot.save_stats_to_github())
+            if interaction.guild:
+                await bot.sync_auto_roles(interaction.guild, announce=False)
+        embed = build_class_embed(interaction.user, cls_key)
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="Guerrero", emoji="⚔️", style=discord.ButtonStyle.danger, row=0)
+    async def btn_melee(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick_class(interaction, "melee")
+
+    @discord.ui.button(label="Tirador", emoji="🏹", style=discord.ButtonStyle.success, row=0)
+    async def btn_ranger(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick_class(interaction, "ranger")
+
+    @discord.ui.button(label="Mago", emoji="🔮", style=discord.ButtonStyle.primary, row=0)
+    async def btn_mage(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick_class(interaction, "mage")
+
+    @discord.ui.button(label="Invocador", emoji="👻", style=discord.ButtonStyle.primary, row=0)
+    async def btn_summoner(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick_class(interaction, "summoner")
+
+    @discord.ui.button(label="Equipo", emoji="👥", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_team(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick_class(interaction, "team")
+
+
+@bot.tree.command(
+    name="clase",
+    description="Elige tu clase, recibe su rol en Discord y ve el equipo para la etapa actual",
+)
+@app_commands.describe(clase="Tu rol (opcional: si lo dejas vacío puedes usar los botones)")
+@app_commands.choices(
+    clase=[
+        app_commands.Choice(name="Guerrero (Melee)", value="melee"),
+        app_commands.Choice(name="Tirador (Ranger)", value="ranger"),
+        app_commands.Choice(name="Mago (Mage)", value="mage"),
+        app_commands.Choice(name="Invocador (Summoner)", value="summoner"),
+        app_commands.Choice(name="Ver equipo completo", value="team"),
+    ]
+)
+async def cmd_clase(
+    interaction: discord.Interaction, clase: Optional[app_commands.Choice[str]] = None
+) -> None:
+    await interaction.response.defer()
+    if clase is not None:
+        ckey = clase.value
+        if ckey != "team":
+            state.player_classes[str(interaction.user.id)] = ckey
+            state.stats_dirty = True
+            await bot.save_stats_to_github()
+            if interaction.guild:
+                await bot.sync_auto_roles(interaction.guild, announce=False)
+    else:
+        ckey = state.player_classes.get(str(interaction.user.id), "team")
+    await interaction.followup.send(embed=build_class_embed(interaction.user, ckey), view=ClassSelectorView())
+
+
+# --- 3. /pilones ---
+def build_pylon_embed(biome_key: str) -> discord.Embed:
+    p = PYLON_GUIDES.get(biome_key, PYLON_GUIDES["cavernas"])
+    npcs_state = state.progress.get("npcs") or {}
+    rescued_lines: list[str] = []
+    for nname in p.get("rescuable_npcs") or []:
+        ok = bool(npcs_state.get(nname))
+        rescued_lines.append(f"{'✅' if ok else '⬜'} {nname}")
+    embed = discord.Embed(
+        title=p["title"],
+        description=(
+            f"**Bioma:** {p['biome_es']}\n\n"
+            f"**💚 Mejor combinación:** {p['best_combo']}\n"
+            f"**🔄 Alternativa:** {p['alt_combo']}\n\n"
+            f"**💰 Descuentos:** {p['discounts']}\n"
+            f"**💡 Consejo:** {p['tips']}"
+        ),
+        color=0x1ABC9C,
+    )
+    if rescued_lines:
+        embed.add_field(name="NPCs rescatables necesarios", value=" · ".join(rescued_lines), inline=False)
+    embed.add_field(name="Reglas de felicidad y Pilones", value=PYLON_RULES_TEXT, inline=False)
+    embed.set_footer(text="Usa el menú de abajo para cambiar de bioma · /pilones")
+    return embed
+
+
+class PylonView(discord.ui.View):
+    def __init__(self, current: str = "cavernas") -> None:
+        super().__init__(timeout=600)
+        opts = [
+            discord.SelectOption(
+                label=info["title"][:95],
+                value=key,
+                description=info["biome_es"][:95],
+                default=(key == current),
+            )
+            for key, info in PYLON_GUIDES.items()
+        ]
+        sel = discord.ui.Select(placeholder="Selecciona un bioma / pilón", options=opts)
+        sel.callback = self._on_select
+        self.add_item(sel)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        vals = (interaction.data or {}).get("values", [])
+        if not vals:
+            await interaction.response.defer()
+            return
+        bkey = str(vals[0])
+        await interaction.response.edit_message(embed=build_pylon_embed(bkey), view=PylonView(bkey))
+
+
+@bot.tree.command(
+    name="pilones",
+    description="Mejores combos de NPCs por bioma para felicidad máxima y todos los Pilones",
+)
+@app_commands.describe(bioma="Bioma específico (por defecto: cavernas)")
+@app_commands.choices(
+    bioma=[app_commands.Choice(name=info["title"], value=k) for k, info in PYLON_GUIDES.items()]
+)
+async def cmd_pilones(
+    interaction: discord.Interaction, bioma: Optional[app_commands.Choice[str]] = None
+) -> None:
+    bkey = bioma.value if bioma else "cavernas"
+    await interaction.response.send_message(embed=build_pylon_embed(bkey), view=PylonView(bkey))
+
+
+# --- 4. /logros ---
+@bot.tree.command(name="logros", description="Medallas y logros del grupo y personales en Modo Maestro")
+@app_commands.describe(jugador="Nombre del jugador en Terraria (vacío = tu cuenta vinculada)")
+@app_commands.autocomplete(jugador=_known_player_autocomplete)
+async def cmd_logros(interaction: discord.Interaction, jugador: Optional[str] = None) -> None:
+    pname = jugador or state.get_player_for_discord_id(interaction.user.id)
+    uid = state.get_discord_id_for_player(pname) if pname else str(interaction.user.id)
+    tasks_done = state.tasks_completed_by_user.get(str(uid), 0) if uid else 0
+    craft_cnt = len(state.user_craft_owned.get(str(uid), [])) if uid else 0
+    pt_live = {p: state.current_playtime(p) for p in set(state.playtime_seconds) | set(state.player_joined_at)}
+    st_live = {
+        p: max(state.best_streak_seconds.get(p, 0.0), state.current_streak(p))
+        for p in set(state.best_streak_seconds) | set(state.player_alive_since)
+    }
+    group_m, personal_m = evaluate_achievements(
+        state.progress,
+        state.deaths,
+        pt_live,
+        st_live,
+        state.records.get("boss_kills_by_player") or {},
+        tasks_completed=tasks_done,
+        player_name=pname,
+        craft_owned_count=craft_cnt,
+    )
+    g_ok = sum(1 for m in group_m if m[3])
+    p_ok = sum(1 for m in personal_m if m[3])
+    g_lines = [
+        f"{'✅' if ok else '⬜'} {em} **{t}** — {d} *({pr})*"
+        for em, t, d, ok, pr in group_m
+    ]
+    p_lines = [
+        f"{'✅' if ok else '⬜'} {em} **{t}** — {d} *({pr})*"
+        for em, t, d, ok, pr in personal_m
+    ]
+    embed = discord.Embed(
+        title=f"🏅 Logros y Medallas — {state.world_display_name or state.world_name}",
+        color=0xF1C40F,
+    )
+    embed.add_field(
+        name=f"🌍 Logros del grupo ({g_ok}/{len(group_m)})",
+        value="\n".join(g_lines)[:1024],
+        inline=False,
+    )
+    header_p = f"👤 Personales de {pname} ({p_ok}/{len(personal_m)})" if pname else f"👤 Personales ({p_ok}/{len(personal_m)} — usa /vincular)"
+    embed.add_field(name=header_p, value="\n".join(p_lines)[:1024], inline=False)
+    embed.set_footer(text="Usa /vincular <tu_nombre_en_terraria> para ligar tus estadísticas a Discord.")
+    await interaction.response.send_message(embed=embed)
+
+
+# --- 5. /materiales ---
+@bot.tree.command(
+    name="materiales",
+    description="Calcula TODOS los materiales base totales de un crafteo complejo y cruza con tu base",
+)
+@app_commands.describe(item="Ítem objetivo (ej: Cénit, Botas de terrachispa, Escudo de cruz ansata)")
+@app_commands.autocomplete(item=crafteo_autocomplete)
+async def cmd_materiales(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer(thinking=True)
+    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    if not resolved:
+        await interaction.followup.send(
+            f"❌ No encontré **`{item}`** en el índice de Terraria. Prueba en español o inglés."
+        )
+        return
+    item_id_res, item_en = resolved
+    is_crimson = "carm" in (state.progress.get("evil") or "").lower()
+    result = await compute_total_base_materials(bot.http_session, item_en, is_crimson=is_crimson)
+    mats = result["materials"]
+    if not mats:
+        await interaction.followup.send(f"ℹ️ No encontré recetas para **`{item_en}`**.")
+        return
+    if len(mats) == 1 and mats[0]["name_en"].lower() == item_en.lower():
+        await interaction.followup.send(
+            f"ℹ️ **`{item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)}`** "
+            "no se fabrica en mesa (se obtiene explorando o como botín). Prueba **`/donde`**."
+        )
+        return
+
+    base_totals, filter_desc, chest_cnt = await _load_base_totals_for_world(state.world_name)
+    owned = set(state.user_craft_owned.get(str(interaction.user.id), []))
+
+    ready_lines: list[str] = []
+    miss_lines: list[str] = []
+    for m in mats:
+        iid = m.get("id")
+        qty = int(m["qty"])
+        lbl = item_label(int(iid)) if iid is not None else translate_en_item_name(m["name_en"], ITEM_NAMES)
+        have_base = base_totals.get(int(iid), 0) if iid is not None else 0
+        is_owned = iid is not None and int(iid) in owned
+        if is_owned or have_base >= qty:
+            tag = " *(tuyo)*" if is_owned and have_base < qty else f" (`{have_base}/{qty}`)"
+            ready_lines.append(f"✅ **{qty}× {lbl}**{tag}")
+        elif have_base > 0:
+            miss_lines.append(f"🟡 **{qty - have_base}× {lbl}** *(tienes {have_base}/{qty} en base)*")
+        else:
+            miss_lines.append(f"⬜ **{qty}× {lbl}**")
+
+    title_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
+    embed = discord.Embed(
+        title=f"🧮 Materiales totales: {title_es}",
+        description=(
+            f"**Pasos intermedios expandidos:** {len(result['steps'])}\n"
+            f"**Total materiales base:** {len(mats)} "
+            f"(✅ **{len(ready_lines)}** listos · ⬜ **{len(miss_lines)}** faltan)"
+            + ("\n⚠️ *Árbol muy grande: algunos sub-crafteos se dejaron agrupados.*" if result["truncated"] else "")
+        ),
+        color=0x57F287 if not miss_lines else 0xF1C40F,
+    )
+    if miss_lines:
+        embed.add_field(
+            name=f"📦 Faltan ({len(miss_lines)})",
+            value="\n".join(miss_lines)[:1024],
+            inline=False,
+        )
+    if ready_lines:
+        embed.add_field(
+            name=f"✅ Ya tienes ({len(ready_lines)})",
+            value="\n".join(ready_lines)[:1024],
+            inline=False,
+        )
+    if item_id_res:
+        fname = get_item_sprite_filename(int(item_id_res))
+        if fname:
+            resolved_urls = await resolve_wiki_image_urls(bot.http_session, [fname])
+            if fname in resolved_urls:
+                embed.set_thumbnail(url=resolved_urls[fname])
+    embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · Variante: {'Carmesí' if is_crimson else 'Corrupción'}")
+    await interaction.followup.send(embed=embed)
+
+
+# --- 6. /donde ---
+@bot.tree.command(
+    name="donde",
+    description="Busca qué enemigo, jefe o bolsa suelta un ítem y su % en Modo Maestro (sin spoilers)",
+)
+@app_commands.describe(item="Nombre del ítem en español o inglés")
+@app_commands.autocomplete(item=crafteo_autocomplete)
+async def cmd_donde(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer(thinking=True)
+    resolved = resolve_item_name_en(item, ITEM_NAMES, SPANISH_TO_ENGLISH_ALIASES)
+    if not resolved:
+        await interaction.followup.send(f"❌ No reconocí **`{item}`** en el índice de Terraria.")
+        return
+    item_id_res, item_en = resolved
+    item_es = item_label(item_id_res) if item_id_res else translate_en_item_name(item_en, ITEM_NAMES)
+    drops = await fetch_wiki_drops(bot.http_session, item_en)
+
+    view = discord.ui.View()
+    view.add_item(
+        discord.ui.Button(
+            label="Ver en Terraria Wiki (ES)",
+            emoji="📖",
+            style=discord.ButtonStyle.link,
+            url=wiki_page_url_es(item_en),
+        )
+    )
+
+    if not drops:
+        await interaction.followup.send(
+            f"ℹ️ No encontré drops registrados para **`{item_es}`** en la Wiki.\n"
+            "Puede ser un ítem **crafteable** (`/crafteo`), de tienda de NPC o pesca.",
+            view=view,
+        )
+        return
+
+    lines: list[str] = []
+    for d in drops[:20]:
+        icon = "👾" if d.get("is_npc") else "🎁"
+        qty_txt = f" ×{d['quantity']}" if d.get("quantity") and d["quantity"] != "1" else ""
+        lines.append(f"{icon} **{d['source_es']}**{qty_txt} — `{d['rate']}`")
+    if len(drops) > 20:
+        lines.append(f"_...y {len(drops) - 20} fuente(s) más en la Wiki._")
+
+    mode_note = "Probabilidades para **Modo Maestro** (Wiki oficial)" if drops[0].get("master_only") else "Datos de la Wiki oficial"
+    embed = discord.Embed(
+        title=f"🎯 Dónde conseguir: {item_es}",
+        description="\n".join(lines)[:4000],
+        color=0x9B59B6,
+    )
+    if item_id_res:
+        fname = get_item_sprite_filename(int(item_id_res))
+        if fname:
+            resolved_urls = await resolve_wiki_image_urls(bot.http_session, [fname])
+            if fname in resolved_urls:
+                embed.set_thumbnail(url=resolved_urls[fname])
+    embed.set_footer(text=f"{mode_note} · No lee cofres del mapa (cero spoilers)")
+    await interaction.followup.send(embed=embed, view=view)
+
+
+# --- 7. /tareas ---
+def build_tasks_embed() -> discord.Embed:
+    pending = [t for t in state.tasks if not t.get("done")]
+    done = [t for t in state.tasks if t.get("done")]
+    lines: list[str] = []
+    for t in pending[:20]:
+        lines.append(f"⬜ **`#{t['id']}`** {t['text']} *(por {t.get('created_by', '?')})*")
+    for t in done[:10]:
+        who = t.get("done_by") or "?"
+        lines.append(f"✅ ~~{t['text']}~~ *(hecha por {who})*")
+    if not lines:
+        lines.append("✨ No hay tareas todavía. Pulsa **➕ Agregar** para anotar la primera.")
+    embed = discord.Embed(
+        title=f"📋 Tareas del grupo ({len(pending)} pendiente(s) · {len(done)} hecha(s))",
+        description="\n".join(lines)[:4000],
+        color=0x57F287 if pending == [] and done else 0x3498DB,
+    )
+    embed.set_footer(text="Quien más tareas complete gana la corona 🏗️ Arquitecto de la Base")
+    return embed
+
+
+class AddTaskModal(discord.ui.Modal, title="Agregar tarea del grupo"):
+    task_text = discord.ui.TextInput(
+        label="¿Qué hay que hacer?",
+        placeholder="Ej: Hacer puente en el infierno, arena de Plantera...",
+        max_length=120,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        clean = str(self.task_text.value).strip()
+        if not clean:
+            await interaction.response.send_message("⚠️ Escribe una tarea válida.", ephemeral=True)
+            return
+        state.tasks.append(
+            {
+                "id": state.next_task_id(),
+                "text": clean,
+                "done": False,
+                "created_by": interaction.user.display_name,
+                "done_by": "",
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            }
+        )
+        if len(state.tasks) > 40:
+            state.tasks = state.tasks[-40:]
+        state.stats_dirty = True
+        asyncio.create_task(bot.save_stats_to_github())
+        await interaction.response.edit_message(embed=build_tasks_embed(), view=TasksView())
+
+
+class TasksView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=900)
+        self.shown_ids: list[int] = []
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        recent = state.tasks[-25:]
+        self.shown_ids = [int(t["id"]) for t in recent]
+        if recent:
+            opts = [
+                discord.SelectOption(
+                    label=f"#{t['id']} {t['text']}"[:95],
+                    value=str(t["id"]),
+                    description=("Completada" if t.get("done") else "Pendiente"),
+                    default=bool(t.get("done")),
+                )
+                for t in recent
+            ]
+            sel = discord.ui.Select(
+                placeholder="✅ Marca / desmarca tareas completadas",
+                min_values=0,
+                max_values=len(opts),
+                options=opts,
+                row=0,
+            )
+            sel.callback = self._on_toggle
+            self.add_item(sel)
+
+        btn_add = discord.ui.Button(label="Agregar", emoji="➕", style=discord.ButtonStyle.success, row=1)
+        btn_add.callback = self._on_add
+        self.add_item(btn_add)
+
+        if any(t.get("done") for t in state.tasks):
+            btn_clear = discord.ui.Button(label="Limpiar hechas", emoji="🧹", style=discord.ButtonStyle.danger, row=1)
+            btn_clear.callback = self._on_clear
+            self.add_item(btn_clear)
+
+        btn_ref = discord.ui.Button(label="Refrescar", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
+        btn_ref.callback = self._on_refresh
+        self.add_item(btn_ref)
+
+    async def _on_toggle(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        selected = {int(v) for v in (interaction.data or {}).get("values", []) if str(v).isdigit()}
+        uid = str(interaction.user.id)
+        for t in state.tasks:
+            tid = int(t["id"])
+            if tid not in self.shown_ids:
+                continue
+            was_done = bool(t.get("done"))
+            now_done = tid in selected
+            if not was_done and now_done:
+                t["done"] = True
+                t["done_by"] = interaction.user.display_name
+                state.tasks_completed_by_user[uid] = int(state.tasks_completed_by_user.get(uid, 0)) + 1
+                state.stats_dirty = True
+            elif was_done and not now_done:
+                t["done"] = False
+                t["done_by"] = ""
+                state.stats_dirty = True
+        self._build()
+        await interaction.edit_original_response(embed=build_tasks_embed(), view=self)
+        asyncio.create_task(bot.save_stats_to_github())
+        if interaction.guild:
+            asyncio.create_task(bot.sync_auto_roles(interaction.guild, announce=True))
+
+    async def _on_add(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(AddTaskModal())
+
+    async def _on_clear(self, interaction: discord.Interaction) -> None:
+        state.tasks = [t for t in state.tasks if not t.get("done")]
+        state.stats_dirty = True
+        self._build()
+        await interaction.response.edit_message(embed=build_tasks_embed(), view=self)
+        asyncio.create_task(bot.save_stats_to_github())
+
+    async def _on_refresh(self, interaction: discord.Interaction) -> None:
+        self._build()
+        await interaction.response.edit_message(embed=build_tasks_embed(), view=self)
+
+
+@bot.tree.command(name="tareas", description="Lista compartida de tareas del grupo con botones")
+@app_commands.describe(agregar="Nueva tarea para agregar rápido (opcional)")
+async def cmd_tareas(interaction: discord.Interaction, agregar: Optional[str] = None) -> None:
+    if agregar and agregar.strip():
+        state.tasks.append(
+            {
+                "id": state.next_task_id(),
+                "text": agregar.strip()[:120],
+                "done": False,
+                "created_by": interaction.user.display_name,
+                "done_by": "",
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            }
+        )
+        if len(state.tasks) > 40:
+            state.tasks = state.tasks[-40:]
+        state.stats_dirty = True
+        asyncio.create_task(bot.save_stats_to_github())
+    await interaction.response.send_message(embed=build_tasks_embed(), view=TasksView())
+
+
+# --- 8. /pociones ---
+def build_potions_embed(
+    category: str, base_totals: dict[int, int], filter_desc: str, chest_cnt: int
+) -> discord.Embed:
+    entries = POTION_GUIDES.get(category, POTION_GUIDES["combate"])
+    title = "🧪 Pociones de Combate" if category == "combate" else "🧭 Pociones de Exploración"
+    lines: list[str] = []
+    for p in entries:
+        in_base, craftable, missing = compute_potion_craftability(p, base_totals, name_fn=item_label)
+        if craftable > 0:
+            status = f"✅ **+{craftable}** crafteables"
+        elif in_base > 0:
+            status = f"🟡 Faltan: {', '.join(missing[:2])}"
+        else:
+            status = f"⬜ Faltan: {', '.join(missing[:2])}"
+        lines.append(f"**{p['name']}** *({p['effect']})*\n   En base: `{in_base}×` · {status}")
+    embed = discord.Embed(
+        title=title,
+        description="\n".join(lines)[:4000],
+        color=0x2ECC71 if category == "combate" else 0x3498DB,
+    )
+    embed.set_footer(text=f"Base: {chest_cnt} cofre(s) ({filter_desc}) · /pociones")
+    return embed
+
+
+class PotionsView(discord.ui.View):
+    def __init__(
+        self, category: str, base_totals: dict[int, int], filter_desc: str, chest_cnt: int
+    ) -> None:
+        super().__init__(timeout=600)
+        self.category = category
+        self.base_totals = base_totals
+        self.filter_desc = filter_desc
+        self.chest_cnt = chest_cnt
+
+    @discord.ui.button(label="Combate", emoji="⚔️", style=discord.ButtonStyle.danger, row=0)
+    async def btn_combat(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.category = "combate"
+        await interaction.response.edit_message(
+            embed=build_potions_embed(self.category, self.base_totals, self.filter_desc, self.chest_cnt),
+            view=self,
+        )
+
+    @discord.ui.button(label="Exploración", emoji="🧭", style=discord.ButtonStyle.primary, row=0)
+    async def btn_explore(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.category = "exploracion"
+        await interaction.response.edit_message(
+            embed=build_potions_embed(self.category, self.base_totals, self.filter_desc, self.chest_cnt),
+            view=self,
+        )
+
+    @discord.ui.button(label="Cofres", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer()
+        self.base_totals, self.filter_desc, self.chest_cnt = await _load_base_totals_for_world(state.world_name)
+        await interaction.edit_original_response(
+            embed=build_potions_embed(self.category, self.base_totals, self.filter_desc, self.chest_cnt),
+            view=self,
+        )
+
+
+@bot.tree.command(
+    name="pociones",
+    description="Recetas de pociones clave e indica cuáles puedes craftear con los cofres de la base",
+)
+@app_commands.describe(categoria="Categoría inicial")
+@app_commands.choices(
+    categoria=[
+        app_commands.Choice(name="⚔️ Combate", value="combate"),
+        app_commands.Choice(name="🧭 Exploración", value="exploracion"),
+    ]
+)
+async def cmd_pociones(
+    interaction: discord.Interaction, categoria: Optional[app_commands.Choice[str]] = None
+) -> None:
+    await interaction.response.defer(thinking=True)
+    cat = categoria.value if categoria else "combate"
+    base_totals, filter_desc, chest_cnt = await _load_base_totals_for_world(state.world_name)
+    view = PotionsView(cat, base_totals, filter_desc, chest_cnt)
+    await interaction.followup.send(
+        embed=build_potions_embed(cat, base_totals, filter_desc, chest_cnt), view=view
+    )
+
+
+# --- 9. /records ---
+@bot.tree.command(name="records", description="Salón de la fama y récords épicos/graciosos del grupo")
+async def cmd_records(interaction: discord.Interaction) -> None:
+    rec = state.records
+    embed = discord.Embed(title="🏆 Salón de la Fama y Récords", color=0xF1C40F)
+
+    fd = rec.get("fastest_death")
+    embed.add_field(
+        name="⚡ Muerte más rápida tras entrar",
+        value=(
+            f"**{fd['player']}** en **{format_duration(float(fd['seconds']))}**\n_{fd.get('cause', '')}_"
+            if isinstance(fd, dict) and fd.get("player")
+            else "Sin registrar todavía."
+        ),
+        inline=False,
+    )
+
+    fb = rec.get("fastest_boss_kill")
+    embed.add_field(
+        name="⚔️ Jefe derrotado más rápido",
+        value=(
+            f"**{fb['boss']}** en **{format_duration(float(fb['seconds']))}** *({', '.join(fb.get('players') or []) or 'grupo'})*"
+            if isinstance(fb, dict) and fb.get("boss")
+            else "Sin registrar todavía."
+        ),
+        inline=False,
+    )
+
+    ls = rec.get("longest_session")
+    embed.add_field(
+        name="⏱️ Sesión más larga",
+        value=(
+            f"**{format_duration(float(ls['seconds']))}** ({ls.get('date', '—')})"
+            if isinstance(ls, dict) and ls.get("seconds")
+            else "Sin registrar todavía."
+        ),
+        inline=True,
+    )
+
+    md = rec.get("most_deaths_session")
+    embed.add_field(
+        name="🩸 Sesión más sangrienta",
+        value=(
+            f"**{md['count']} muertes** ({md.get('date', '—')})"
+            if isinstance(md, dict) and md.get("count")
+            else "Sin registrar todavía."
+        ),
+        inline=True,
+    )
+
+    wd = rec.get("weekly_deaths") or {}
+    if wd.get("week") == state.current_iso_week() and wd.get("counts"):
+        top_w = sorted(wd["counts"].items(), key=lambda x: x[1], reverse=True)[0]
+        w_txt = f"**{top_w[0]}** — {top_w[1]} muertes ({wd['week']})"
+    else:
+        w_txt = "Sin muertes esta semana."
+    embed.add_field(name="🪦 Víctima de la semana", value=w_txt, inline=False)
+
+    all_p = set(state.best_streak_seconds) | set(state.player_alive_since)
+    if all_p:
+        best_s = max(((max(state.best_streak_seconds.get(p, 0.0), state.current_streak(p)), p) for p in all_p), key=lambda x: x[0])
+        s_txt = f"**{best_s[1]}** — {format_duration(best_s[0])} sin morir" if best_s[0] > 0 else "—"
+    else:
+        s_txt = "Sin datos todavía."
+    embed.add_field(name="🔥 Mayor racha sin morir", value=s_txt, inline=True)
+
+    all_pt = set(state.playtime_seconds) | set(state.player_joined_at)
+    if all_pt:
+        top_pt = max(((state.current_playtime(p), p) for p in all_pt), key=lambda x: x[0])
+        pt_txt = f"**{top_pt[1]}** — {format_duration(top_pt[0])}"
+    else:
+        pt_txt = "Sin datos todavía."
+    embed.add_field(name="⏳ Más tiempo jugado", value=pt_txt, inline=True)
+
+    bkp = rec.get("boss_kills_by_player") or {}
+    if bkp:
+        top_b = max(bkp.items(), key=lambda x: x[1])
+        embed.add_field(name="👑 Matabosses", value=f"**{top_b[0]}** — {top_b[1]} victorias", inline=False)
+
+    embed.set_footer(text="Los récords se actualizan solos y alimentan los roles automáticos.")
+    await interaction.response.send_message(embed=embed)
+
+
+# --- 10. /alertas ---
+def build_alerts_embed(uid: int) -> discord.Embed:
+    u_str = str(uid)
+    lines = []
+    for a in ALERT_TYPES:
+        on = u_str in (state.alert_subs.get(a["key"]) or [])
+        lines.append(f"{'🟢' if on else '⚫'} {a['emoji']} **{a['label']}** — {a['desc']}")
+    embed = discord.Embed(
+        title="🔔 Tus alertas con mención",
+        description="\n".join(lines),
+        color=0x3498DB,
+    )
+    embed.set_footer(text="Pulsa los botones abajo para activar o desactivar tus pings personales.")
+    return embed
+
+
+class AlertsView(discord.ui.View):
+    def __init__(self, uid: int) -> None:
+        super().__init__(timeout=600)
+        self.uid = str(uid)
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        for idx, a in enumerate(ALERT_TYPES):
+            on = self.uid in (state.alert_subs.get(a["key"]) or [])
+            btn = discord.ui.Button(
+                label=a["label"],
+                emoji=a["emoji"],
+                style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary,
+                row=0 if idx < 3 else 1,
+            )
+
+            async def _cb(interaction: discord.Interaction, akey: str = a["key"]) -> None:
+                if str(interaction.user.id) != self.uid:
+                    await interaction.response.send_message("Abre tu propio `/alertas`.", ephemeral=True)
+                    return
+                subs = state.alert_subs.setdefault(akey, [])
+                if self.uid in subs:
+                    subs.remove(self.uid)
+                else:
+                    subs.append(self.uid)
+                state.stats_dirty = True
+                self._build()
+                await interaction.response.edit_message(
+                    embed=build_alerts_embed(interaction.user.id), view=self
+                )
+                asyncio.create_task(bot.save_stats_to_github())
+
+            btn.callback = _cb
+            self.add_item(btn)
+
+
+@bot.tree.command(
+    name="alertas",
+    description="Activa o desactiva pings personales (jefes, eventos, Mercader Ambulante, coronas)",
+)
+async def cmd_alertas(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(
+        embed=build_alerts_embed(interaction.user.id),
+        view=AlertsView(interaction.user.id),
+        ephemeral=True,
+    )
+
+
+# --- 11. /timelapse ---
+@bot.tree.command(
+    name="timelapse",
+    description="Genera un GIF animado con la evolución del mapa (guardado en bot-state)",
+)
+@app_commands.describe(capturar="Si es True, guarda primero una nueva captura del mapa actual")
+async def cmd_timelapse(interaction: discord.Interaction, capturar: bool = False) -> None:
+    await interaction.response.defer(thinking=True)
+    stem = state.world_name.removesuffix(".wld").strip() or "Maestro"
+    frames_meta = await bot.list_timelapse_frames(stem)
+    if capturar or not frames_meta:
+        ok, msg = await bot.capture_timelapse_frame(stem, delay_secs=0)
+        if not ok and not frames_meta:
+            await interaction.followup.send(f"❌ No pude crear la primera captura: {msg}")
+            return
+        frames_meta = await bot.list_timelapse_frames(stem)
+
+    if not frames_meta:
+        await interaction.followup.send("⚠️ Todavía no hay capturas guardadas para este mundo.")
+        return
+
+    loaded: list[tuple[str, bytes]] = []
+    assert bot.http_session is not None
+    for idx, fobj in enumerate(frames_meta[-20:], 1):
+        dl = fobj.get("download_url")
+        if not dl:
+            continue
+        try:
+            async with bot.http_session.get(dl, headers=github_headers()) as resp:
+                if resp.status == 200:
+                    raw = await resp.read()
+                    nm = str(fobj.get("name", ""))
+                    # frame_YYYYMMDD_HHMMSS.png -> DD/MM HH:MM
+                    m_ts = re.search(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})", nm)
+                    lbl = f"#{idx} · {m_ts.group(3)}/{m_ts.group(2)} {m_ts.group(4)}:{m_ts.group(5)}" if m_ts else f"#{idx}"
+                    loaded.append((lbl, raw))
+        except Exception:
+            continue
+
+    if not loaded:
+        await interaction.followup.send("❌ No pude descargar las capturas del timelapse.")
+        return
+
+    gif_bytes = await asyncio.to_thread(build_timelapse_gif, loaded, 900)
+    if not gif_bytes:
+        await interaction.followup.send("❌ Error generando el GIF del timelapse.")
+        return
+
+    await interaction.followup.send(
+        content=f"🎞️ **Timelapse de `{stem}`** ({len(loaded)} captura(s) · guardado automáticamente al cerrar cada sesión).",
+        file=discord.File(io.BytesIO(gif_bytes), filename=f"timelapse_{stem}.gif"),
+    )
+
+
+# --- 12. /vincular ---
+@bot.tree.command(
+    name="vincular",
+    description="Vincula tu personaje de Terraria a tu cuenta de Discord para recibir roles automáticos",
+)
+@app_commands.describe(
+    jugador="Nombre exacto de tu personaje dentro de Terraria",
+    usuario="Usuario de Discord (vacío = tú mismo)",
+)
+@app_commands.autocomplete(jugador=_known_player_autocomplete)
+async def cmd_vincular(
+    interaction: discord.Interaction,
+    jugador: str,
+    usuario: Optional[discord.Member] = None,
+) -> None:
+    await interaction.response.defer(thinking=True)
+    clean_p = jugador.strip()
+    if not clean_p:
+        await interaction.followup.send("❌ Indica un nombre de personaje válido.")
+        return
+    target_user = usuario or interaction.user
+    uid_str = str(target_user.id)
+
+    # Keep mapping strictly 1-to-1
+    for k in list(state.player_links.keys()):
+        if k.lower() == clean_p.lower() or state.player_links[k] == uid_str:
+            state.player_links.pop(k, None)
+    state.player_links[clean_p] = uid_str
+    if interaction.guild_id:
+        state.role_guild_id = interaction.guild_id
+    state.stats_dirty = True
+    await bot.save_stats_to_github()
+
+    ok, rmsg = await bot.sync_auto_roles(interaction.guild, announce=False)
+    extra = f"\n🔄 {rmsg}" if ok else f"\n⚠️ {rmsg}"
+    await interaction.followup.send(
+        f"✅ Vinculado: personaje **`{clean_p}`** ↔ <@{uid_str}>.{extra}"
+    )
+
+
+# --- 13. /roles ---
+def build_roles_embed(guild: Optional[discord.Guild]) -> discord.Embed:
+    perm_ok = False
+    if guild is not None and guild.me is not None:
+        perm_ok = bool(guild.me.guild_permissions.manage_roles)
+    status_txt = "🟢 Activos" if state.roles_enabled else "⏸️ En pausa"
+    perm_txt = "✅ Permiso **Administrar roles** OK" if perm_ok else "⚠️ Falta permiso **Administrar roles** en `Terraria cuevi`"
+
+    crowns_lines: list[str] = []
+    live_lines: list[str] = []
+    class_lines: list[str] = []
+    mile_lines: list[str] = []
+
+    for rdef in AUTO_ROLES_CATALOG:
+        holders = state.role_holders_multi.get(rdef["key"]) or []
+        h_txt = ", ".join(f"<@{u}>" for u in holders[:5]) if holders else "_vacante_"
+        line = f"**{rdef['name']}** — {h_txt}"
+        cat = rdef["category"]
+        if cat == "crown":
+            crowns_lines.append(line)
+        elif cat == "live":
+            live_lines.append(line)
+        elif cat == "class":
+            class_lines.append(line)
+        else:
+            mile_lines.append(line)
+
+    embed = discord.Embed(
+        title="👑 Roles Automáticos e Interactivos (17)",
+        description=f"**Estado:** {status_txt} · {perm_txt}\n**Vinculados:** {len(state.player_links)} jugador(es)",
+        color=0xF1C40F if state.roles_enabled else 0x95A5A6,
+    )
+    embed.add_field(name="🏆 Coronas competitivas (traspaso en vivo)", value="\n".join(crowns_lines)[:1024], inline=False)
+    embed.add_field(name="🟢 Estado en vivo", value="\n".join(live_lines)[:1024], inline=False)
+    embed.add_field(name="🎭 Clases interactivas (`/clase`)", value="\n".join(class_lines)[:1024], inline=False)
+    embed.add_field(name="⭐ Hitos permanentes", value="\n".join(mile_lines)[:1024], inline=False)
+    embed.set_footer(text="Pon el rol Terraria cuevi por encima de estos roles en Ajustes del servidor → Roles.")
+    return embed
+
+
+class RolesDashboardView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=600)
+
+    @discord.ui.button(label="Sincronizar roles", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
+    async def btn_sync(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(thinking=True)
+        ok, msg = await bot.sync_auto_roles(interaction.guild, announce=True, create_missing=True)
+        await interaction.edit_original_response(embed=build_roles_embed(interaction.guild), view=self)
+        await interaction.followup.send(("✅ " if ok else "⚠️ ") + msg, ephemeral=True)
+
+    @discord.ui.button(label="Activar / Pausar", emoji="⏯️", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        state.roles_enabled = not state.roles_enabled
+        state.stats_dirty = True
+        asyncio.create_task(bot.save_stats_to_github())
+        await interaction.response.edit_message(embed=build_roles_embed(interaction.guild), view=self)
+
+    @discord.ui.button(label="Ver vínculos", emoji="🔗", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_links(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        lines = [f"• **`{p}`** ↔ <@{u}>" for p, u in sorted(state.player_links.items())]
+        unlinked = [p for p in state.known_player_names() if not state.get_discord_id_for_player(p)]
+        desc = "\n".join(lines) if lines else "Todavía nadie vinculó su personaje."
+        if unlinked:
+            desc += f"\n\n**Sin vincular aún:** {', '.join(f'`{u}`' for u in unlinked[:15])}\nUsa `/vincular <nombre>`."
+        await interaction.response.send_message(
+            embed=discord.Embed(title="🔗 Cuentas vinculadas", description=desc[:4000], color=0x3498DB),
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(
+    name="roles",
+    description="Panel de los 17 roles automáticos: coronas de muertes, estado en vivo, clases e hitos",
+)
+async def cmd_roles(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(
+        embed=build_roles_embed(interaction.guild), view=RolesDashboardView()
+    )
 
 
 if __name__ == "__main__":

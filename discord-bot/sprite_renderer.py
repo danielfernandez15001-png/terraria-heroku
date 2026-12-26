@@ -1084,3 +1084,410 @@ def render_craft_card_png(
     out = io.BytesIO()
     img.save(out, format="PNG", optimize=True)
     return out.getvalue()
+
+
+# --- v8 Additions: Live Wiki Drops, Recursive Base Materials & Timelapse GIF ---
+import math
+
+_DROPS_CACHE: dict[str, list[dict]] = {}
+
+_STOP_LEAF_ITEMS: set[str] = {
+    "wood",
+    "glass",
+    "bottle",
+    "bottled water",
+    "water",
+    "lava",
+    "honey",
+    "gel",
+    "torch",
+    "cobweb",
+    "silk",
+    "chain",
+    "stone block",
+    "dirt block",
+    "mud block",
+    "sand block",
+    "clay block",
+    "obsidian",
+    "mushroom",
+    "glowing mushroom",
+    "copper coin",
+    "silver coin",
+    "gold coin",
+    "platinum coin",
+    "fall star",
+    "fallen star",
+    "lens",
+    "bone",
+    "stinger",
+    "jungle spores",
+    "vine",
+    "feather",
+    "coral",
+    "shark fin",
+    "amber",
+    "ruby",
+    "diamond",
+    "emerald",
+    "sapphire",
+    "topaz",
+    "amethyst",
+    "hellstone",
+    "meteorite",
+    "demonite ore",
+    "crimtane ore",
+    "soul of light",
+    "soul of night",
+    "soul of flight",
+    "soul of fright",
+    "soul of might",
+    "soul of sight",
+    "cursed flame",
+    "ichor",
+    "pixie dust",
+    "crystal shard",
+    "ectoplasm",
+    "luminite",
+    "chlorophyte ore",
+}
+
+_CRIMSON_MARKERS = ("blood butcherer", "crimtane", "tissue sample", "vertebra", "ichor", "bloody spine")
+_CORRUPT_MARKERS = ("light's bane", "demonite", "shadow scale", "rotten chunk", "cursed flame", "worm food")
+
+
+def _extract_span_by_class(raw: str, cls_name: str) -> Optional[str]:
+    """Extracts the inner HTML of the first <span class='...cls_name...'> handling nested spans."""
+    pat = re.compile(rf'<span\b[^>]*class="[^"]*\b{re.escape(cls_name)}\b[^"]*"[^>]*>', re.I)
+    m = pat.search(raw)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    tag_re = re.compile(r"<(/?)span\b[^>]*>", re.I)
+    pos = start
+    for tm in tag_re.finditer(raw, pos):
+        if tm.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return raw[start : tm.start()]
+        else:
+            depth += 1
+    return raw[start:]
+
+
+def _strip_eico_spans(raw: str) -> str:
+    """Removes nested <span class='eico ...'>...</span> platform icons."""
+    out = raw
+    pat = re.compile(r'<span\b[^>]*class="[^"]*\beico\b[^"]*"[^>]*>', re.I)
+    tag_re = re.compile(r"<(/?)span\b[^>]*>", re.I)
+    while True:
+        m = pat.search(out)
+        if not m:
+            break
+        depth = 1
+        end_idx = len(out)
+        for tm in tag_re.finditer(out, m.end()):
+            if tm.group(1) == "/":
+                depth -= 1
+                if depth == 0:
+                    end_idx = tm.end()
+                    break
+            else:
+                depth += 1
+        out = out[: m.start()] + " " + out[end_idx:]
+    return out
+
+
+def _clean_drop_rate(raw_rate: str) -> str:
+    """Extracts Master Mode drop rate (when available) and strips HTML/wikitext cleanly."""
+    text = html.unescape(str(raw_rate or ""))
+    text = _strip_eico_spans(text)
+
+    master_inner = _extract_span_by_class(text, "m-master")
+    if master_inner is None:
+        master_inner = _extract_span_by_class(text, "m-expert-master")
+    if master_inner is not None:
+        text = master_inner
+
+    text = re.sub(r"<br\s*/?>", " · ", text, flags=re.I)
+    text = re.sub(r"\[\[[^\]|]+\|([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"\[\[([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"\s*·\s*", " · ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ·")
+    return text or "—"
+
+
+def _clean_drop_qty(raw_qty: str) -> str:
+    text = _clean_drop_rate(raw_qty)
+    return text.replace("–", "-")
+
+
+def _translate_drop_source(nameraw: str) -> str:
+    clean = html.unescape(str(nameraw or "")).strip()
+    if not clean:
+        return "Desconocido"
+    m_bag = re.match(r"^Treasure Bag \((.+)\)$", clean, flags=re.I)
+    if m_bag:
+        inner = m_bag.group(1).strip()
+        return f"Bolsa del tesoro ({translate_boss_name(inner)})"
+    mob_es = translate_mob_name(clean)
+    if mob_es.lower() != clean.lower():
+        return mob_es
+    item_es = translate_en_item_name(clean, {})
+    return item_es
+
+
+async def fetch_wiki_drops(
+    session: Optional[aiohttp.ClientSession], item_name_en: str
+) -> list[dict]:
+    """Queries terraria.wiki.gg Cargo Drops table and returns clean Spanish Master-mode entries."""
+    _load_index()
+    key = item_name_en.strip().lower()
+    if key in _DROPS_CACHE:
+        return _DROPS_CACHE[key]
+    if session is None:
+        return []
+
+    escaped = item_name_en.strip().replace('"', '\\"')
+    params = {
+        "action": "cargoquery",
+        "tables": "Drops",
+        "fields": "nameraw,item,quantity,rate,isfromnpc,normal,expert,master",
+        "where": f'item="{escaped}"',
+        "limit": "30",
+        "format": "json",
+    }
+    try:
+        async with session.get(
+            _WIKI_API, params=params, headers=_UA, timeout=aiohttp.ClientTimeout(total=12)
+        ) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+    except Exception as exc:
+        log.warning("Cargo Drops query falló (%s): %s", item_name_en, exc)
+        return []
+
+    raw_rows: list[dict] = []
+    for row in data.get("cargoquery") or []:
+        t = row.get("title") or {}
+        nameraw = html.unescape(str(t.get("nameraw") or "")).strip()
+        if not nameraw:
+            continue
+        is_master = str(t.get("master") or "0") == "1"
+        is_normal = str(t.get("normal") or "0") == "1"
+        is_expert = str(t.get("expert") or "0") == "1"
+        is_npc = str(t.get("isfromnpc") or "0") == "1"
+        qty = _clean_drop_qty(str(t.get("quantity") or "1"))
+        rate = _clean_drop_rate(str(t.get("rate") or ""))
+        source_es = _translate_drop_source(nameraw)
+        raw_rows.append(
+            {
+                "source_en": nameraw,
+                "source_es": source_es,
+                "quantity": qty,
+                "rate": rate,
+                "is_npc": is_npc,
+                "normal": is_normal,
+                "expert": is_expert,
+                "master": is_master,
+            }
+        )
+
+    has_master = any(r["master"] for r in raw_rows)
+    filtered = [r for r in raw_rows if r["master"]] if has_master else raw_rows
+
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for r in filtered:
+        sig = (r["source_es"].lower(), r["rate"])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        r["master_only"] = bool(has_master)
+        results.append(r)
+
+    _DROPS_CACHE[key] = results
+    return results
+
+
+def _pick_best_recipe(
+    recipes: list[dict], path: frozenset[str], is_crimson: bool
+) -> Optional[dict]:
+    """Selects an acyclic recipe, favoring Crimson or Corruption variants matching the world."""
+    candidates: list[tuple[int, dict]] = []
+    for rec in recipes:
+        ings = rec.get("ingredients") or []
+        if not ings:
+            continue
+        if any(i["name"].strip().lower() in path for i in ings):
+            continue
+        score = 0
+        ing_lows = " | ".join(i["name"].lower() for i in ings)
+        has_crim = any(m in ing_lows for m in _CRIMSON_MARKERS)
+        has_corr = any(m in ing_lows for m in _CORRUPT_MARKERS)
+        if is_crimson and has_crim:
+            score += 10
+        elif is_crimson and has_corr:
+            score -= 10
+        elif (not is_crimson) and has_corr:
+            score += 10
+        elif (not is_crimson) and has_crim:
+            score -= 10
+        # Slight penalty for generic 'Any ' groups if an exact version exists
+        if any(i["name"].lower().startswith("any ") for i in ings):
+            score -= 1
+        candidates.append((score, rec))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
+async def compute_total_base_materials(
+    session: Optional[aiohttp.ClientSession],
+    item_name_en: str,
+    is_crimson: bool = False,
+    max_depth: int = 6,
+) -> dict:
+    """Recursively expands Cargo Recipes into consolidated base materials."""
+    _load_index()
+    clean_target = item_name_en.strip()
+    target_id = _NAME_TO_ID.get(clean_target.lower())
+    totals: dict[str, dict] = {}
+    steps: list[str] = []
+    seen_steps: set[str] = set()
+    budget = [35]
+    truncated = [False]
+
+    def _add_leaf(name_en: str, iid: Optional[int], qty: int) -> None:
+        key = name_en.strip().lower()
+        if key not in totals:
+            totals[key] = {"name_en": name_en.strip(), "id": iid, "qty": 0}
+        totals[key]["qty"] += int(qty)
+
+    def _is_leaf_stop(name_en: str) -> bool:
+        low = name_en.strip().lower()
+        if low.startswith("any "):
+            return True
+        if low.endswith(" bar"):
+            return True
+        if low in _STOP_LEAF_ITEMS:
+            return True
+        return False
+
+    async def _expand(name_en: str, iid: Optional[int], needed_qty: int, depth: int, path: frozenset[str]) -> None:
+        low = name_en.strip().lower()
+        if depth > 0 and (depth >= max_depth or _is_leaf_stop(name_en) or low in path):
+            _add_leaf(name_en, iid, needed_qty)
+            return
+
+        if low in _RECIPE_CACHE:
+            recs = _RECIPE_CACHE[low]
+        else:
+            if budget[0] <= 0:
+                truncated[0] = True
+                _add_leaf(name_en, iid, needed_qty)
+                return
+            budget[0] -= 1
+            recs = await fetch_wiki_recipes(session, name_en)
+
+        if not recs:
+            _add_leaf(name_en, iid, needed_qty)
+            return
+
+        rec = _pick_best_recipe(recs, path, is_crimson)
+        if rec is None:
+            _add_leaf(name_en, iid, needed_qty)
+            return
+
+        amt = max(1, int(rec.get("amount") or 1))
+        batches = math.ceil(max(1, needed_qty) / amt)
+        res_name = rec.get("result") or name_en
+        if res_name.lower() not in seen_steps and depth > 0:
+            seen_steps.add(res_name.lower())
+            steps.append(res_name)
+
+        next_path = path | {low, res_name.lower()}
+        for ing in rec.get("ingredients") or []:
+            ing_name = ing["name"]
+            ing_id = ing.get("id")
+            if ing_id is None:
+                ing_id = _NAME_TO_ID.get(ing_name.lower())
+            ing_qty = max(1, int(ing.get("qty") or 1)) * batches
+            await _expand(ing_name, ing_id, ing_qty, depth + 1, next_path)
+
+    await _expand(clean_target, target_id, 1, 0, frozenset())
+
+    materials = sorted(
+        totals.values(),
+        key=lambda m: (-int(m["qty"]), m["name_en"].lower()),
+    )
+    return {
+        "target_en": clean_target,
+        "target_id": target_id,
+        "materials": materials,
+        "steps": steps,
+        "truncated": truncated[0],
+    }
+
+
+def build_timelapse_gif(
+    frames: list[tuple[str, bytes]], duration_ms: int = 900
+) -> Optional[bytes]:
+    """Builds an animated GIF from [(label, png_bytes), ...] with bottom-left labels."""
+    if not frames:
+        return None
+    pil_frames: list[Image.Image] = []
+    base_size: Optional[tuple[int, int]] = None
+    font = _load_font(15)
+
+    for label, raw in frames:
+        try:
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        except Exception:
+            continue
+        if base_size is None:
+            base_size = im.size
+        elif im.size != base_size:
+            im = im.resize(base_size, Image.Resampling.NEAREST)
+
+        # Stamp a subtle bottom-left label pill
+        overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        w, h = im.size
+        text = str(label)[:48]
+        pad_x, pad_y = 8, 5
+        try:
+            bbox = odraw.textbbox((0, 0), text, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        except Exception:
+            tw, th = len(text) * 8, 16
+        rx0, ry0 = 10, max(0, h - th - pad_y * 2 - 10)
+        rx1, ry1 = min(w - 6, rx0 + tw + pad_x * 2), min(h - 6, ry0 + th + pad_y * 2)
+        odraw.rounded_rectangle((rx0, ry0, rx1, ry1), radius=6, fill=(15, 20, 35, 195))
+        odraw.text((rx0 + pad_x, ry0 + pad_y - 1), text, font=font, fill=(245, 248, 255, 255))
+        merged = Image.alpha_composite(im, overlay).convert("RGB")
+        pil_frames.append(merged.quantize(colors=128, method=Image.Quantize.MEDIANCUT))
+
+    if not pil_frames:
+        return None
+
+    out = io.BytesIO()
+    if len(pil_frames) == 1:
+        pil_frames[0].save(out, format="GIF", optimize=True)
+    else:
+        pil_frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=0,
+            optimize=True,
+        )
+    return out.getvalue()
+
