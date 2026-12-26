@@ -72,10 +72,6 @@ jobs:
           chmod +x "$HOME/terraria-srv/TerrariaServer.bin.x86_64"
           rm -rf /tmp/terraria.zip /tmp/terraria
 
-          curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-cli-linux-amd64" -o /usr/local/bin/playit \
-            || curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/download/v0.15.26/playit-linux-amd64" -o /usr/local/bin/playit
-          chmod +x /usr/local/bin/playit
-
       - name: Restaurar mundo desde el repositorio privado de respaldos
         run: |
           BACKUP_DIR="$HOME/world-backup"
@@ -148,15 +144,15 @@ jobs:
           }
 
           echo "[playit] Iniciando túnel TCP hacia 127.0.0.1:7777..."
-          printf 'secret_key = "%s"\n' "${PLAYIT_SECRET}" > "$HOME/.config/playit_gg/playit.toml"
-          playit --secret "${PLAYIT_SECRET}" > /tmp/playit.log 2>&1 &
-          PLAYIT_PID=$!
-          sleep 3
-          if ! kill -0 "$PLAYIT_PID" 2>/dev/null; then
+          docker rm -f playit >/dev/null 2>&1 || true
+          docker run -d --name playit --net=host -e SECRET_KEY="${PLAYIT_SECRET}" ghcr.io/playit-cloud/playit-agent:2.1
+          sleep 4
+          if ! docker ps --filter "name=playit" --filter "status=running" --format '{{.Names}}' | grep -q '^playit$'; then
             echo "[playit] Falló al iniciar. Log:"
-            cat /tmp/playit.log || true
+            docker logs playit || true
             exit 1
           fi
+          docker logs playit | tail -n 15 || true
 
           cat > "$CONFIG_FILE" <<EOF
           world=${WORLD_FILE}
@@ -209,7 +205,7 @@ jobs:
             kill "$TERRARIA_WRAP_PID" 2>/dev/null || true
             wait "$TERRARIA_WRAP_PID" 2>/dev/null || true
             push_backup || true
-            kill "$PLAYIT_PID" 2>/dev/null || true
+            docker rm -f playit >/dev/null 2>&1 || true
             payload=$(jq -nc --arg r "$reason" '{event:"server_stopped",reason:$r}')
             send_event "$payload"
             exec 3>&- || true
