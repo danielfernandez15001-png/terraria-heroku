@@ -58,6 +58,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
+      - name: Descargar scripts del repositorio
+        uses: actions/checkout@v4
+
       - name: Instalar dependencias
         run: |
           sudo apt-get update -qq
@@ -195,6 +198,14 @@ jobs:
           mkfifo "$FIFO"
           exec 3<> "$FIFO"
 
+          SNIFFER_PID=""
+          if [ -n "${BOT_URL}" ] && [ -f "scripts/terraria_sniffer.py" ]; then
+            sudo env BOT_URL="${BOT_URL}" BOT_AUTH_SECRET="${BOT_AUTH_SECRET}" \
+              python3 -u scripts/terraria_sniffer.py --exe "$HOME/terraria-srv/TerrariaServer.exe" --port 7777 &
+            SNIFFER_PID=$!
+            sleep 1
+          fi
+
           echo "[terraria] Iniciando Terraria ${TERRARIA_VERSION}: ${WORLD_NAME} (size=${WORLD_SIZE}, diff=${DIFFICULTY}, max=${MAX_PLAYERS})..."
           (
             PLAYING_FILE="/tmp/terraria.playing"
@@ -315,6 +326,9 @@ jobs:
             wait "$TERRARIA_WRAP_PID" 2>/dev/null || true
             push_backup || true
             docker rm -f playit >/dev/null 2>&1 || true
+            if [ -n "${SNIFFER_PID:-}" ]; then
+              sudo kill "$SNIFFER_PID" 2>/dev/null || true
+            fi
             payload=$(jq -nc --arg r "$reason" '{event:"server_stopped",reason:$r}')
             send_event "$payload"
             exec 3>&- || true

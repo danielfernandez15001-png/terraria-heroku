@@ -379,6 +379,7 @@ class ServerState:
         self.base_radius_x: int = 100
         self.base_radius_y: int = 60
         self.base_mode: str = "ambos"  # ambos | radio | nombrados
+        self.chest_diff_enabled: bool = False
 
     def get_coins(self, uid: str | int) -> int:
         return int(self.coins.get(str(uid), 1000))
@@ -710,7 +711,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v9.1).")
+        log.info("Slash commands sincronizados (v9.2).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -803,7 +804,8 @@ class TerrariaBot(discord.Client):
                     if state.stats_dirty:
                         await self.save_stats_to_github()
                     if state.online:
-                        await self.check_chest_diff()
+                        if state.chest_diff_enabled:
+                            await self.check_chest_diff()
                         await self.sync_auto_roles(announce=True)
 
                 # Refresh panel every 1 minute (online OR offline)
@@ -1201,6 +1203,8 @@ class TerrariaBot(discord.Client):
                         for gk, rmap in parsed["guild_role_holders"].items()
                         if isinstance(rmap, dict)
                     }
+                if "chest_diff_enabled" in parsed:
+                    state.chest_diff_enabled = bool(parsed["chest_diff_enabled"])
                 log.info(
                     "Estadísticas, progreso y panel cargados desde %s/%s (%s).",
                     BACKUP_REPO,
@@ -1257,6 +1261,7 @@ class TerrariaBot(discord.Client):
                 "base_radius_x": state.base_radius_x,
                 "base_radius_y": state.base_radius_y,
                 "base_mode": state.base_mode,
+                "chest_diff_enabled": state.chest_diff_enabled,
                 "player_links": state.player_links,
                 "player_classes": state.player_classes,
                 "tasks": state.tasks,
@@ -1573,7 +1578,7 @@ class TerrariaBot(discord.Client):
                     rname = rdef["name"]
                     new_uids = desired.get(rk, set())
                     global_prev_uids = set(state.role_holders_multi.get(rk, []))
-                    prev_uids = set(g_holders.get(rk, global_prev_uids if state.role_guild_id == target_guild.id else []))
+                    prev_uids = set(g_holders.get(rk, []))
 
                     role: Optional[discord.Role] = None
                     saved_id = g_role_ids.get(rk)
@@ -1870,7 +1875,7 @@ class TerrariaBot(discord.Client):
                 "players": len(state.players),
                 "players_synced": state.players_synced,
                 "address": SERVER_ADDRESS,
-                "version": "v9.1",
+                "version": "v9.2",
             }
         )
 
@@ -2003,7 +2008,8 @@ class TerrariaBot(discord.Client):
         elif event == "player_death":
             player = self._clean_console_token(data.get("player", "Jugador")) or "Jugador"
             raw_msg = self._clean_console_token(data.get("message", f"{player} murió"))
-            es_msg = translate_death_message(player, raw_msg)
+            provided_es = self._clean_console_token(data.get("message_es", ""))
+            es_msg = provided_es if provided_es else translate_death_message(player, raw_msg)
             state.update_streak_for_player(player, reset=True)
             state.deaths[player] = state.deaths.get(player, 0) + 1
             state.last_death[player] = es_msg[:120]
@@ -2080,9 +2086,13 @@ class TerrariaBot(discord.Client):
         elif event == "world_event":
             label = str(data.get("label", "Evento especial")).strip()
             emoji = str(data.get("emoji", "⚡")).strip()
-            state.active_event = f"{emoji} {label}"
-            if label not in state.session_events:
-                state.session_events.append(label)
+            clear_event = bool(data.get("clear_event", False))
+            if clear_event:
+                state.active_event = None
+            else:
+                state.active_event = f"{emoji} {label}"
+                if label not in state.session_events:
+                    state.session_events.append(label)
             if "hardmode" in label.lower() or "espíritus" in label.lower():
                 state.progress["hardmode"] = True
                 state.stats_dirty = True
