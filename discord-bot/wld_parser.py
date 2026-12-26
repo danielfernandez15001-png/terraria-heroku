@@ -170,6 +170,8 @@ class WorldInfo:
     tiles_offset: int = 0
     surface_layer: int = 0
     rock_layer: int = 0
+    spawn_x: int = 0
+    spawn_y: int = 0
     tile_frame_important: list[bool] = field(default_factory=list)
 
     @property
@@ -281,8 +283,8 @@ def parse_wld_header(data: bytes) -> WorldInfo:
     r.read_int32()  # jungleBackStyle
     r.read_int32()  # hellBackStyle
 
-    r.read_int32()  # spawnTileX
-    r.read_int32()  # spawnTileY
+    spawn_x = r.read_int32()  # spawnTileX
+    spawn_y = r.read_int32()  # spawnTileY
     surface_layer = int(r.read_double())
     rock_layer = int(r.read_double())
     r.read_double()  # tempTime
@@ -465,6 +467,8 @@ def parse_wld_header(data: bytes) -> WorldInfo:
         tiles_offset=tiles_offset,
         surface_layer=surface_layer,
         rock_layer=rock_layer,
+        spawn_x=spawn_x,
+        spawn_y=spawn_y,
         tile_frame_important=tile_frame_important,
     )
 
@@ -618,4 +622,31 @@ def parse_wld_chests(data: bytes) -> list[dict]:
         return chests
     except Exception:
         return []
+
+
+def filter_base_chests(
+    chests: list[dict],
+    center_x: int,
+    center_y: int,
+    radius_x: int = 100,
+    radius_y: int = 60,
+    mode: str = "ambos",
+) -> list[dict]:
+    """Filters chests to only the players' base (near spawn/base center and/or renamed)."""
+    filtered: list[dict] = []
+    for c in chests:
+        is_named = bool((c.get("name") or "").strip())
+        in_radius = (
+            abs(int(c.get("x", 0)) - center_x) <= radius_x
+            and abs(int(c.get("y", 0)) - center_y) <= radius_y
+        )
+        if mode == "nombrados":
+            keep = is_named
+        elif mode == "radio":
+            keep = in_radius
+        else:  # "ambos": near base OR explicitly renamed by players
+            keep = in_radius or is_named
+        if keep:
+            filtered.append(c)
+    return filtered
 

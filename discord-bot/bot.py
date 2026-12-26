@@ -17,6 +17,7 @@ from discord import app_commands
 from wld_parser import (
     BOSS_ORDER,
     WorldInfo,
+    filter_base_chests,
     parse_wld_chests,
     parse_wld_header,
     render_world_map_png,
@@ -226,6 +227,13 @@ class ServerState:
         # Watchdog heartbeat & 5-minute chest diff snapshot
         self.last_heartbeat: Optional[datetime] = None
         self.last_chest_snapshot: Optional[dict[str, dict[int, int]]] = None
+
+        # Base chest filter (prevents spoiling unexplored world chests)
+        self.base_x: Optional[int] = None
+        self.base_y: Optional[int] = None
+        self.base_radius_x: int = 100
+        self.base_radius_y: int = 60
+        self.base_mode: str = "ambos"  # ambos | radio | nombrados
 
     def difficulty_label(self) -> str:
         return {"0": "Clásico", "1": "Experto", "2": "Maestro", "3": "Viaje"}.get(
@@ -448,7 +456,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v4).")
+        log.info("Slash commands sincronizados (v4.1).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -525,18 +533,45 @@ class TerrariaBot(discord.Client):
                 log.warning("Error en background_loop: %s", exc)
             await asyncio.sleep(30)
 
+    def _extract_base_chests_sync(self, data: bytes) -> tuple[list[dict], str]:
+        info = parse_wld_header(data)
+        all_chests = parse_wld_chests(data)
+        if not all_chests:
+            return [], "no hay cofres legibles"
+        cx = state.base_x if state.base_x is not None else info.spawn_x
+        cy = state.base_y if state.base_y is not None else info.spawn_y
+        base = filter_base_chests(
+            all_chests,
+            cx,
+            cy,
+            radius_x=state.base_radius_x,
+            radius_y=state.base_radius_y,
+            mode=state.base_mode,
+        )
+        origin = "base personalizada" if state.base_x is not None else "spawn"
+        if state.base_mode == "nombrados":
+            desc = f"solo cofres con nombre ({len(base)} encontrados)"
+        elif state.base_mode == "radio":
+            desc = f"radio ±{state.base_radius_x}×{state.base_radius_y} desde {origin} ({cx},{cy})"
+        else:
+            desc = f"radio ±{state.base_radius_x}×{state.base_radius_y} desde {origin} ({cx},{cy}) o nombrados"
+        return base, desc
+
+    async def get_base_chests(self, data: bytes) -> tuple[list[dict], str]:
+        return await asyncio.to_thread(self._extract_base_chests_sync, data)
+
     async def check_chest_diff(self) -> None:
         filename = state.world_name if state.world_name.endswith(".wld") else f"{state.world_name}.wld"
         data, _ = await self.download_world_bytes(filename)
         if not data:
             return
-        chests = await asyncio.to_thread(parse_wld_chests, data)
+        chests, _ = await self.get_base_chests(data)
         if not chests:
             return
         curr_snap = summarize_chest_totals(chests)
         if state.last_chest_snapshot is None:
             state.last_chest_snapshot = curr_snap
-            log.info("Snapshot inicial de cofres cargado (%d cofres con ítems).", len(curr_snap))
+            log.info("Snapshot inicial de cofres de la base cargado (%d cofres).", len(curr_snap))
             return
 
         prev_snap = state.last_chest_snapshot
@@ -570,7 +605,7 @@ class TerrariaBot(discord.Client):
         if len(changes) > 10:
             body += f"\n_...y {len(changes) - 10} cofre(s) más modificados._"
         await self.send_notice(
-            f"📦 **Cambios en cofres** *(últimos 5 min · conectados: {who})*\n{body}",
+            f"📦 **Cambios en cofres de la base** *(últimos 5 min · conectados: {who})*\n{body}",
             color=0xE67E22,
         )
 
@@ -653,6 +688,16 @@ class TerrariaBot(discord.Client):
                         state.panel_channel_id = int(parsed["panel_channel_id"])
                     if parsed.get("panel_message_id"):
                         state.panel_message_id = int(parsed["panel_message_id"])
+                    if parsed.get("base_x") is not None:
+                        state.base_x = int(parsed["base_x"])
+                    if parsed.get("base_y") is not None:
+                        state.base_y = int(parsed["base_y"])
+                    if parsed.get("base_radius_x") is not None:
+                        state.base_radius_x = int(parsed["base_radius_x"])
+                    if parsed.get("base_radius_y") is not None:
+                        state.base_radius_y = int(parsed["base_radius_y"])
+                    if parsed.get("base_mode") in ("ambos", "radio", "nombrados"):
+                        state.base_mode = str(parsed["base_mode"])
                     log.info("Estadísticas, progreso y panel cargados desde %s/%s.", BACKUP_REPO, STATS_PATH)
         except Exception as exc:
             log.warning("No se pudieron cargar stats desde GitHub: %s", exc)
@@ -692,6 +737,11 @@ class TerrariaBot(discord.Client):
             "progress": state.progress,
             "panel_channel_id": state.panel_channel_id,
             "panel_message_id": state.panel_message_id,
+            "base_x": state.base_x,
+            "base_y": state.base_y,
+            "base_radius_x": state.base_radius_x,
+            "base_radius_y": state.base_radius_y,
+            "base_mode": state.base_mode,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         encoded = base64.b64encode(
@@ -824,7 +874,7 @@ class TerrariaBot(discord.Client):
                 "online": state.online,
                 "players": len(state.players),
                 "address": SERVER_ADDRESS,
-                "version": "v4",
+                "version": "v4.1",
             }
         )
 
@@ -1506,7 +1556,7 @@ async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="cofres", description="Lista los cofres con nombre y cofres llenos del mundo (.wld)")
+@bot.tree.command(name="cofres", description="Lista solo los cofres de la base (sin spoilers del resto del mundo)")
 @app_commands.describe(mundo="Nombre del mundo (por defecto: el actual)")
 async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = None) -> None:
     await interaction.response.defer(thinking=True)
@@ -1516,9 +1566,12 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
     if not data:
         await interaction.followup.send(f"❌ {err}")
         return
-    chests = await asyncio.to_thread(parse_wld_chests, data)
+    chests, filter_desc = await bot.get_base_chests(data)
     if not chests:
-        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        await interaction.followup.send(
+            f"🧰 No encontré cofres en la base de `{filename}` ({filter_desc}).\n"
+            "Ajusta el radio o modo con **`/base`**."
+        )
         return
 
     non_empty = [c for c in chests if c.get("items")]
@@ -1539,18 +1592,15 @@ async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = No
         lines.append(f"{label} — {total_stacks} slots ({total_qty} ítems)\n   _{preview}_")
 
     embed = discord.Embed(
-        title=f"🧰 Cofres de {filename} ({len(non_empty)} con ítems / {len(chests)} totales)",
-        description="\n".join(lines) if lines else "No hay cofres con ítems todavía.",
+        title=f"🧰 Cofres de la base — {filename} ({len(non_empty)} con ítems / {len(chests)} en base)",
+        description="\n".join(lines) if lines else "Todos los cofres de la base están vacíos.",
         color=0xE67E22,
     )
-    if len(ordered) > 20:
-        embed.set_footer(text=f"Mostrando 20 de {len(ordered)} cofres · Usa /buscar-item para filtrar")
-    else:
-        embed.set_footer(text="Datos leídos del último respaldo .wld (cada 5 min)")
+    embed.set_footer(text=f"Filtro sin spoilers: {filter_desc} · /base para cambiar")
     await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="buscar-item", description="Busca un ítem en todos los cofres del mundo (.wld)")
+@bot.tree.command(name="buscar-item", description="Busca un ítem solo en los cofres de la base (sin spoilers)")
 @app_commands.describe(
     item="Nombre en español (ej: hermes, lingote, oro) o ID numérico",
     mundo="Nombre del mundo (por defecto: el actual)",
@@ -1567,9 +1617,11 @@ async def cmd_buscar_item(
     if not data:
         await interaction.followup.send(f"❌ {err}")
         return
-    chests = await asyncio.to_thread(parse_wld_chests, data)
+    chests, filter_desc = await bot.get_base_chests(data)
     if not chests:
-        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        await interaction.followup.send(
+            f"⚠️ No hay cofres detectados en la base ({filter_desc}). Ajusta con **`/base`**."
+        )
         return
 
     q = item.strip().lower()
@@ -1587,8 +1639,8 @@ async def cmd_buscar_item(
 
     if not hits:
         await interaction.followup.send(
-            f"🔍 No encontré **`{item}`** en ningún cofre de `{filename}`.\n"
-            "*(Consejo: también puedes buscar por ID numérico de Terraria, ej: `54` para Botas de Hermes.)*"
+            f"🔍 No encontré **`{item}`** en los cofres de la base ({len(chests)} revisados).\n"
+            "*(No busco fuera de la base para evitar spoilers · usa `/base` si quieres ampliar el radio.)*"
         )
         return
 
@@ -1598,18 +1650,15 @@ async def cmd_buscar_item(
         for c_label, iid, qty in hits[:20]
     ]
     embed = discord.Embed(
-        title=f"🔎 Resultados para \"{item}\" ({total_found} total en {len(hits)} stack(s))",
+        title=f"🔎 En tu base: \"{item}\" ({total_found} total en {len(hits)} stack(s))",
         description="\n".join(lines),
         color=0x3498DB,
     )
-    if len(hits) > 20:
-        embed.set_footer(text=f"Mostrando 20 de {len(hits)} coincidencias · {filename}")
-    else:
-        embed.set_footer(text=f"Mundo: {filename} (último respaldo .wld)")
+    embed.set_footer(text=f"Solo base ({filter_desc}) · /base para cambiar")
     await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="crafteo", description="Revisa qué piezas tienes en cofres para Terraspark, Ankh o Zenith")
+@bot.tree.command(name="crafteo", description="Revisa piezas en cofres de la base para Terraspark, Ankh o Zenith")
 @app_commands.choices(
     receta=[
         app_commands.Choice(name="Botas de Terraspark", value="terraspark"),
@@ -1631,9 +1680,11 @@ async def cmd_crafteo(
     if not data:
         await interaction.followup.send(f"❌ {err}")
         return
-    chests = await asyncio.to_thread(parse_wld_chests, data)
+    chests, filter_desc = await bot.get_base_chests(data)
     if not chests:
-        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        await interaction.followup.send(
+            f"⚠️ No hay cofres en la base ({filter_desc}). Ajusta con **`/base`**."
+        )
         return
 
     item_locs: dict[int, list[str]] = {}
@@ -1663,17 +1714,69 @@ async def cmd_crafteo(
             lines.append(f"⬜ {label}")
 
     header = (
-        f"🎉 **¡Ya tienes {final_qty}× {recipe['title']} en cofres!**\n\n"
+        f"🎉 **¡Ya tienes {final_qty}× {recipe['title']} en la base!**\n\n"
         if final_qty > 0
-        else f"Progreso en cofres: **{have_count}/{len(recipe['ingredients'])}** ingredientes\n\n"
+        else f"Progreso en cofres de la base: **{have_count}/{len(recipe['ingredients'])}** ingredientes\n\n"
     )
     embed = discord.Embed(
         title=f"🧪 Tracker de crafteo: {recipe['title']}",
         description=header + "\n".join(lines),
         color=0x57F287 if final_qty > 0 else 0xF1C40F,
     )
-    embed.set_footer(text=f"Escaneados {len(chests)} cofres en {filename} (último respaldo .wld)")
+    embed.set_footer(text=f"Solo {len(chests)} cofre(s) de la base ({filter_desc}) · sin spoilers")
     await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="base", description="Configura qué cofres cuentan como 'tu base' (para evitar spoilers)")
+@app_commands.describe(
+    modo="ambos (cerca del spawn o con nombre), radio (solo cerca), o nombrados (solo con nombre)",
+    radio="Radio horizontal en bloques alrededor de la base/spawn (por defecto: 100)",
+    x="Coordenada X personalizada de tu base (opcional, vacío = spawn)",
+    y="Coordenada Y personalizada de tu base (opcional, vacío = spawn)",
+)
+@app_commands.choices(
+    modo=[
+        app_commands.Choice(name="Ambos (cerca o nombrados)", value="ambos"),
+        app_commands.Choice(name="Solo radio cerca de la base", value="radio"),
+        app_commands.Choice(name="Solo cofres renombrados", value="nombrados"),
+    ]
+)
+async def cmd_base(
+    interaction: discord.Interaction,
+    modo: Optional[app_commands.Choice[str]] = None,
+    radio: Optional[app_commands.Range[int, 20, 400]] = None,
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+) -> None:
+    changed = False
+    if modo is not None:
+        state.base_mode = modo.value
+        changed = True
+    if radio is not None:
+        state.base_radius_x = int(radio)
+        state.base_radius_y = max(40, int(radio * 0.6))
+        changed = True
+    if x is not None and y is not None:
+        state.base_x = int(x)
+        state.base_y = int(y)
+        changed = True
+    if changed:
+        state.last_chest_snapshot = None  # reset diff baseline for new filter
+        state.stats_dirty = True
+        await bot.save_stats_to_github()
+
+    origin = f"Personalizada (`{state.base_x}`, `{state.base_y}`)" if state.base_x is not None else "Spawn automático del mundo"
+    embed = discord.Embed(
+        title="🏠 Configuración de cofres de la base",
+        description=(
+            f"**Modo:** `{state.base_mode}`\n"
+            f"**Radio:** ±`{state.base_radius_x}` × ±`{state.base_radius_y}` bloques\n"
+            f"**Centro:** {origin}\n\n"
+            "_`/cofres`, `/buscar-item`, `/crafteo` y el aviso cada 5 min solo miran estos cofres para no hacer spoilers del mapa._"
+        ),
+        color=0x57F287 if changed else 0x3498DB,
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 if __name__ == "__main__":
