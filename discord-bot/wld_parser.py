@@ -577,3 +577,45 @@ def render_world_map_png(data: bytes, max_width: int = 840) -> Optional[bytes]:
         return buf.getvalue()
     except Exception:
         return None
+
+
+def parse_wld_chests(data: bytes) -> list[dict]:
+    """Reads all chests (position, custom name, and stacked items) from a .wld file."""
+    ok, _ = validate_wld_bytes(data)
+    if not ok:
+        return []
+    try:
+        r = BinaryReader(data)
+        version = r.read_int32()
+        r.read_bytes(7)  # relogic
+        r.read_byte()    # file type
+        r.read_uint32()  # revision
+        r.read_uint64()  # flags
+        num_sections = r.read_int16()
+        section_offsets = [r.read_int32() for _ in range(num_sections)]
+        if len(section_offsets) < 3:
+            return []
+
+        r.seek(section_offsets[2])
+        num_chests = r.read_int16()
+        global_max_items = r.read_int16() if version < 294 else 0
+        chests: list[dict] = []
+
+        for _ in range(num_chests):
+            x = r.read_int32()
+            y = r.read_int32()
+            name = r.read_string()
+            max_items = r.read_int32() if version >= 294 else global_max_items
+            items: list[dict] = []
+            for _ in range(max_items):
+                stack = r.read_int16()
+                if stack > 0:
+                    item_id = r.read_int32()
+                    prefix = r.read_byte()
+                    items.append({"id": item_id, "stack": stack, "prefix": prefix})
+            chests.append({"x": x, "y": y, "name": name.strip(), "items": items})
+
+        return chests
+    except Exception:
+        return []
+

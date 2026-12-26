@@ -27,7 +27,7 @@ on:
       backup_interval_min:
         description: "Cada cuántos minutos respaldar el mundo"
         required: false
-        default: "15"
+        default: "5"
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
       DIFFICULTY: ${{ inputs.difficulty || '2' }}
       MAX_PLAYERS: ${{ inputs.max_players || '6' }}
       AUTO_RELAY: ${{ inputs.auto_relay }}
-      BACKUP_INTERVAL_MIN: ${{ inputs.backup_interval_min || '15' }}
+      BACKUP_INTERVAL_MIN: ${{ inputs.backup_interval_min || '5' }}
       SERVER_PASSWORD: ${{ secrets.SERVER_PASSWORD }}
       PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
       BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
@@ -196,8 +196,33 @@ jobs:
 
           echo "[terraria] Iniciando Terraria ${TERRARIA_VERSION}: ${WORLD_NAME} (size=${WORLD_SIZE}, diff=${DIFFICULTY}, max=${MAX_PLAYERS})..."
           (
+            PLAYING_FILE="/tmp/terraria.playing"
+            PLAYING_LIST=""
+            RE_PLAYER='^([^(]+) \([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+\)$'
             stdbuf -oL "$HOME/terraria-srv/TerrariaServer.bin.x86_64" -config "$CONFIG_FILE" < "$FIFO" 2>&1 | while IFS= read -r line; do
               echo "$line"
+              if [ -f "$PLAYING_FILE" ]; then
+                if [[ "$line" == *"No players connected"* ]]; then
+                  rm -f "$PLAYING_FILE"
+                  PLAYING_LIST=""
+                  send_event '{"event":"players_sync","players":[]}'
+                  continue
+                elif [[ "$line" =~ $RE_PLAYER ]]; then
+                  pn="${BASH_REMATCH[1]}"
+                  pn="${pn#"${pn%%[![:space:]]*}"}"
+                  pn="${pn%"${pn##*[![:space:]]}"}"
+                  if [ -n "$pn" ]; then
+                    PLAYING_LIST+="${pn}"$'\n'
+                  fi
+                  continue
+                elif [[ "$line" =~ ^Connected\ to\ [0-9]+\ player ]]; then
+                  rm -f "$PLAYING_FILE"
+                  payload=$(printf '%s' "$PLAYING_LIST" | jq -Rsc 'split("\n") | map(select(length > 0)) | {event:"players_sync", players:.}')
+                  PLAYING_LIST=""
+                  send_event "$payload"
+                  continue
+                fi
+              fi
               if [[ "$line" == *"Server started"* ]]; then
                 payload=$(jq -nc --arg wn "$WORLD_NAME" --arg ws "$WORLD_SIZE" --arg df "$DIFFICULTY" --arg mp "$MAX_PLAYERS" \
                   '{event:"server_started",world_name:$wn,world_size:$ws,difficulty:$df,max_players:($mp|tonumber)}')
@@ -290,6 +315,7 @@ jobs:
 
           START_TS=$(date +%s)
           LAST_BACKUP_TS=$START_TS
+          LAST_PLAYING_TS=$START_TS
           MAX_SECONDS=$((5 * 3600 + 30 * 60))       # 5h 30m
           WARN_5_SECONDS=$((MAX_SECONDS - 300))     # 5 min before close
           WARN_1_SECONDS=$((MAX_SECONDS - 60))      # 1 min before close
@@ -304,6 +330,13 @@ jobs:
             sleep 8
             NOW_TS=$(date +%s)
             ELAPSED=$((NOW_TS - START_TS))
+
+            # Periodic player list sync (~60s) using Terraria's internal 'playing' command
+            if [ -n "${BOT_URL}" ] && [ $((NOW_TS - LAST_PLAYING_TS)) -ge 60 ]; then
+              LAST_PLAYING_TS=$NOW_TS
+              touch /tmp/terraria.playing
+              echo "playing" >&3 || true
+            fi
 
             # Poll commands from Discord bot (if configured)
             if [ -n "${BOT_URL}" ]; then

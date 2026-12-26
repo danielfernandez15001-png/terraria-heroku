@@ -17,10 +17,36 @@ from discord import app_commands
 from wld_parser import (
     BOSS_ORDER,
     WorldInfo,
+    parse_wld_chests,
     parse_wld_header,
     render_world_map_png,
     validate_wld_bytes,
 )
+from wiki_data import CRAFT_RECIPES, ITEM_NAMES, WIKI_ENTRIES
+
+
+def item_label(item_id: int) -> str:
+    return ITEM_NAMES.get(item_id, f"ID #{item_id}")
+
+
+def chest_display_name(chest: dict) -> str:
+    name = (chest.get("name") or "").strip()
+    x, y = chest.get("x", 0), chest.get("y", 0)
+    return f"{name} ({x},{y})" if name else f"Cofre ({x},{y})"
+
+
+def summarize_chest_totals(chests: list[dict]) -> dict[str, dict[int, int]]:
+    snap: dict[str, dict[int, int]] = {}
+    for ch in chests:
+        items = ch.get("items") or []
+        if not items:
+            continue
+        key = chest_display_name(ch)
+        totals: dict[int, int] = snap.setdefault(key, {})
+        for it in items:
+            iid = int(it["id"])
+            totals[iid] = totals.get(iid, 0) + int(it["stack"])
+    return snap
 
 logging.basicConfig(
     level=logging.INFO,
@@ -196,6 +222,10 @@ class ServerState:
         # Live Discord panel message reference
         self.panel_channel_id: Optional[int] = None
         self.panel_message_id: Optional[int] = None
+
+        # Watchdog heartbeat & 5-minute chest diff snapshot
+        self.last_heartbeat: Optional[datetime] = None
+        self.last_chest_snapshot: Optional[dict[str, dict[int, int]]] = None
 
     def difficulty_label(self) -> str:
         return {"0": "Clásico", "1": "Experto", "2": "Maestro", "3": "Viaje"}.get(
@@ -418,7 +448,7 @@ class TerrariaBot(discord.Client):
         await self.load_stats_from_github()
         await self.sync_online_from_github()
         await self.tree.sync()
-        log.info("Slash commands sincronizados (v3).")
+        log.info("Slash commands sincronizados (v4).")
         await self.start_web_server()
         self.bg_task = asyncio.create_task(self.background_loop())
 
@@ -439,10 +469,36 @@ class TerrariaBot(discord.Client):
         while not self.is_closed():
             try:
                 ticks += 1
+                now = datetime.now(timezone.utc)
+
+                # Heartbeat / Watchdog: >90s without /poll or /event -> mark offline
+                if state.online and state.last_heartbeat is not None:
+                    hb_age = (now - state.last_heartbeat).total_seconds()
+                    if hb_age > 90:
+                        state.flush_all_playtimes()
+                        state.online = False
+                        state.players.clear()
+                        state.player_joined_at.clear()
+                        state.player_alive_since.clear()
+                        state.active_boss = None
+                        state.active_event = None
+                        state.shutdown_eta = None
+                        state.empty_since = None
+                        state.idle_shutdown_triggered = False
+                        state.session_started_at = None
+                        if state.stats_dirty:
+                            await self.save_stats_to_github()
+                        await self.send_notice(
+                            "🔴 **Conexión perdida con el servidor** (sin señal >90s). Panel actualizado a **APAGADO**.",
+                            color=0xED4245,
+                        )
+                        await self.update_presence()
+                        await self.refresh_panel()
+
                 if state.online and len(state.players) == 0:
                     if state.empty_since is None:
-                        state.empty_since = datetime.now(timezone.utc)
-                    idle_secs = (datetime.now(timezone.utc) - state.empty_since).total_seconds()
+                        state.empty_since = now
+                    idle_secs = (now - state.empty_since).total_seconds()
                     if idle_secs >= IDLE_SHUTDOWN_MINUTES * 60 and not state.idle_shutdown_triggered:
                         state.idle_shutdown_triggered = True
                         state.pending_commands.append({"type": "shutdown", "minutes": 1})
@@ -460,12 +516,63 @@ class TerrariaBot(discord.Client):
                         state.flush_all_playtimes()
                     if state.stats_dirty:
                         await self.save_stats_to_github()
+                    if state.online:
+                        await self.check_chest_diff()
 
                 if ticks % 4 == 0 and state.online and state.panel_message_id:
                     await self.refresh_panel()
             except Exception as exc:
                 log.warning("Error en background_loop: %s", exc)
             await asyncio.sleep(30)
+
+    async def check_chest_diff(self) -> None:
+        filename = state.world_name if state.world_name.endswith(".wld") else f"{state.world_name}.wld"
+        data, _ = await self.download_world_bytes(filename)
+        if not data:
+            return
+        chests = await asyncio.to_thread(parse_wld_chests, data)
+        if not chests:
+            return
+        curr_snap = summarize_chest_totals(chests)
+        if state.last_chest_snapshot is None:
+            state.last_chest_snapshot = curr_snap
+            log.info("Snapshot inicial de cofres cargado (%d cofres con ítems).", len(curr_snap))
+            return
+
+        prev_snap = state.last_chest_snapshot
+        changes: list[str] = []
+        all_keys = sorted(set(prev_snap.keys()) | set(curr_snap.keys()))
+        for key in all_keys:
+            p_items = prev_snap.get(key, {})
+            c_items = curr_snap.get(key, {})
+            if p_items == c_items:
+                continue
+            item_ids = sorted(set(p_items.keys()) | set(c_items.keys()))
+            diffs: list[str] = []
+            for iid in item_ids:
+                delta = c_items.get(iid, 0) - p_items.get(iid, 0)
+                if delta > 0:
+                    diffs.append(f"+{delta} {item_label(iid)}")
+                elif delta < 0:
+                    diffs.append(f"{delta} {item_label(iid)}")
+            if diffs:
+                summary = ", ".join(diffs[:6])
+                if len(diffs) > 6:
+                    summary += f" (+{len(diffs) - 6} más)"
+                changes.append(f"**{key}**: {summary}")
+
+        state.last_chest_snapshot = curr_snap
+        if not changes:
+            return
+
+        who = ", ".join(sorted(state.players)) if state.players else "desconocido"
+        body = "\n".join(changes[:10])
+        if len(changes) > 10:
+            body += f"\n_...y {len(changes) - 10} cofre(s) más modificados._"
+        await self.send_notice(
+            f"📦 **Cambios en cofres** *(últimos 5 min · conectados: {who})*\n{body}",
+            color=0xE67E22,
+        )
 
     async def update_presence(self) -> None:
         if not self.is_ready():
@@ -717,7 +824,7 @@ class TerrariaBot(discord.Client):
                 "online": state.online,
                 "players": len(state.players),
                 "address": SERVER_ADDRESS,
-                "version": "v3",
+                "version": "v4",
             }
         )
 
@@ -729,8 +836,10 @@ class TerrariaBot(discord.Client):
         except Exception:
             return web.json_response({"error": "invalid json"}, status=400)
 
+        now = datetime.now(timezone.utc)
         event = str(data.get("event", "")).strip()
-        state.last_event = datetime.now(timezone.utc).isoformat()
+        state.last_event = now.isoformat()
+        state.last_heartbeat = now
 
         if event == "server_started":
             state.online = True
@@ -883,6 +992,29 @@ class TerrariaBot(discord.Client):
             await self.send_notice(f"{emoji} **{label}**", color=0xE67E22)
             await self.refresh_panel()
 
+        elif event == "players_sync":
+            raw_list = data.get("players", [])
+            if isinstance(raw_list, list):
+                new_players = {str(p).strip() for p in raw_list if str(p).strip()}
+                changed = (new_players != state.players) or (not state.online)
+                state.online = True
+                for p in new_players - state.players:
+                    state.player_joined_at.setdefault(p, now)
+                    state.player_alive_since.setdefault(p, now)
+                    state.session_players.add(p)
+                for p in state.players - new_players:
+                    state.flush_player_time(p)
+                state.players = new_players
+                if len(state.players) == 0:
+                    if state.empty_since is None:
+                        state.empty_since = now
+                else:
+                    state.empty_since = None
+                    state.idle_shutdown_triggered = False
+                if changed:
+                    await self.update_presence()
+                    await self.refresh_panel()
+
         elif event == "warning":
             text = str(data.get("message", "Aviso del servidor"))
             await self.send_notice(f"⚠️ **AVISO:** {text}", color=0xFEE75C)
@@ -892,6 +1024,7 @@ class TerrariaBot(discord.Client):
     async def handle_poll(self, request: web.Request) -> web.Response:
         if not self.check_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
+        state.last_heartbeat = datetime.now(timezone.utc)
         commands = state.pending_commands[:]
         state.pending_commands.clear()
         return web.json_response({"commands": commands})
@@ -1321,6 +1454,226 @@ async def cmd_descargar_mundo(interaction: discord.Interaction, mundo: str = "Ma
         file=discord.File(io.BytesIO(data), filename=filename),
         ephemeral=True,
     )
+
+
+async def wiki_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    q = current.lower().strip()
+    matches = [
+        app_commands.Choice(name=entry["title"].replace("👑 ", "").replace("👁️ ", "").replace("🐛 ", "").replace("🧠 ", "").replace("🐝 ", "").replace("💀 ", "").replace("🦌 ", "").replace("🔥 ", "").replace("💗 ", "").replace("👀 ", "").replace("🤖 ", "").replace("🌿 ", "").replace("🗿 ", "").replace("🦈 ", "").replace("🦋 ", "").replace("🧙 ", "").replace("🌙 ", "").replace("🛠️ ", "").replace("🔧 ", "").replace("✂️ ", "").replace("🍺 ", "").replace("🎣 ", "").replace("🎩 ", "")[:100], value=key)
+        for key, entry in WIKI_ENTRIES.items()
+        if not q or q in key or q in entry["title"].lower()
+    ]
+    return matches[:25]
+
+
+@bot.tree.command(name="wiki", description="Mini wiki en español de jefes y NPCs (cruzada con tu progreso)")
+@app_commands.describe(tema="Nombre del jefe o NPC")
+@app_commands.autocomplete(tema=wiki_autocomplete)
+async def cmd_wiki(interaction: discord.Interaction, tema: str) -> None:
+    q = tema.lower().strip()
+    entry = WIKI_ENTRIES.get(q)
+    if entry is None:
+        for key, val in WIKI_ENTRIES.items():
+            if q in key or q in val["title"].lower():
+                entry = val
+                break
+    if entry is None:
+        sample = ", ".join(f"`{k}`" for k in list(WIKI_ENTRIES.keys())[:10])
+        await interaction.response.send_message(
+            f"❌ No encontré `{tema}` en la mini wiki.\nPrueba con algunos como: {sample}...",
+            ephemeral=True,
+        )
+        return
+
+    status_line = ""
+    if entry["type"] == "boss":
+        done = bool(state.progress.get("bosses", {}).get(entry["key"]))
+        status_line = "✅ **Ya derrotado en este mundo**" if done else "⬜ **Aún pendiente en este mundo**"
+        color = 0x57F287 if done else 0xE74C3C
+    else:
+        saved = bool(state.progress.get("npcs", {}).get(entry["key"]))
+        status_line = "✅ **Ya rescatado en este mundo**" if saved else "⬜ **Aún no rescatado**"
+        color = 0x57F287 if saved else 0x3498DB
+
+    embed = discord.Embed(
+        title=entry["title"],
+        description=f"{status_line}\n\n{entry['body']}",
+        color=color,
+    )
+    embed.set_footer(text=f"Mundo: {state.world_name} · /wiki")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="cofres", description="Lista los cofres con nombre y cofres llenos del mundo (.wld)")
+@app_commands.describe(mundo="Nombre del mundo (por defecto: el actual)")
+async def cmd_cofres(interaction: discord.Interaction, mundo: Optional[str] = None) -> None:
+    await interaction.response.defer(thinking=True)
+    target = mundo or state.world_name
+    filename = target if target.endswith(".wld") else f"{target}.wld"
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}")
+        return
+    chests = await asyncio.to_thread(parse_wld_chests, data)
+    if not chests:
+        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        return
+
+    non_empty = [c for c in chests if c.get("items")]
+    named = [c for c in non_empty if c.get("name")]
+    unnamed = [c for c in non_empty if not c.get("name")]
+    ordered = named + unnamed
+
+    lines: list[str] = []
+    for c in ordered[:20]:
+        total_stacks = len(c["items"])
+        total_qty = sum(it["stack"] for it in c["items"])
+        preview = ", ".join(
+            f"{it['stack']}x {item_label(it['id'])}" for it in c["items"][:3]
+        )
+        if total_stacks > 3:
+            preview += "…"
+        label = f"**{chest_display_name(c)}**"
+        lines.append(f"{label} — {total_stacks} slots ({total_qty} ítems)\n   _{preview}_")
+
+    embed = discord.Embed(
+        title=f"🧰 Cofres de {filename} ({len(non_empty)} con ítems / {len(chests)} totales)",
+        description="\n".join(lines) if lines else "No hay cofres con ítems todavía.",
+        color=0xE67E22,
+    )
+    if len(ordered) > 20:
+        embed.set_footer(text=f"Mostrando 20 de {len(ordered)} cofres · Usa /buscar-item para filtrar")
+    else:
+        embed.set_footer(text="Datos leídos del último respaldo .wld (cada 5 min)")
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="buscar-item", description="Busca un ítem en todos los cofres del mundo (.wld)")
+@app_commands.describe(
+    item="Nombre en español (ej: hermes, lingote, oro) o ID numérico",
+    mundo="Nombre del mundo (por defecto: el actual)",
+)
+async def cmd_buscar_item(
+    interaction: discord.Interaction,
+    item: str,
+    mundo: Optional[str] = None,
+) -> None:
+    await interaction.response.defer(thinking=True)
+    target = mundo or state.world_name
+    filename = target if target.endswith(".wld") else f"{target}.wld"
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}")
+        return
+    chests = await asyncio.to_thread(parse_wld_chests, data)
+    if not chests:
+        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        return
+
+    q = item.strip().lower()
+    is_num = q.isdigit()
+    target_id = int(q) if is_num else -1
+
+    hits: list[tuple[str, int, int]] = []  # (chest_label, item_id, qty)
+    for c in chests:
+        c_label = chest_display_name(c)
+        for it in c.get("items") or []:
+            iid = int(it["id"])
+            name_es = ITEM_NAMES.get(iid, "")
+            if (is_num and iid == target_id) or (not is_num and name_es and q in name_es.lower()):
+                hits.append((c_label, iid, int(it["stack"])))
+
+    if not hits:
+        await interaction.followup.send(
+            f"🔍 No encontré **`{item}`** en ningún cofre de `{filename}`.\n"
+            "*(Consejo: también puedes buscar por ID numérico de Terraria, ej: `54` para Botas de Hermes.)*"
+        )
+        return
+
+    total_found = sum(h[2] for h in hits)
+    lines = [
+        f"• **{qty}× {item_label(iid)}** en **{c_label}**"
+        for c_label, iid, qty in hits[:20]
+    ]
+    embed = discord.Embed(
+        title=f"🔎 Resultados para \"{item}\" ({total_found} total en {len(hits)} stack(s))",
+        description="\n".join(lines),
+        color=0x3498DB,
+    )
+    if len(hits) > 20:
+        embed.set_footer(text=f"Mostrando 20 de {len(hits)} coincidencias · {filename}")
+    else:
+        embed.set_footer(text=f"Mundo: {filename} (último respaldo .wld)")
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="crafteo", description="Revisa qué piezas tienes en cofres para Terraspark, Ankh o Zenith")
+@app_commands.choices(
+    receta=[
+        app_commands.Choice(name="Botas de Terraspark", value="terraspark"),
+        app_commands.Choice(name="Escudo de Ankh", value="ankh"),
+        app_commands.Choice(name="Zenith", value="zenith"),
+    ]
+)
+async def cmd_crafteo(
+    interaction: discord.Interaction,
+    receta: app_commands.Choice[str],
+) -> None:
+    await interaction.response.defer(thinking=True)
+    recipe = CRAFT_RECIPES.get(receta.value)
+    if not recipe:
+        await interaction.followup.send("❌ Receta no reconocida.")
+        return
+    filename = state.world_name if state.world_name.endswith(".wld") else f"{state.world_name}.wld"
+    data, err = await bot.download_world_bytes(filename)
+    if not data:
+        await interaction.followup.send(f"❌ {err}")
+        return
+    chests = await asyncio.to_thread(parse_wld_chests, data)
+    if not chests:
+        await interaction.followup.send(f"⚠️ No pude leer cofres de `{filename}`.")
+        return
+
+    item_locs: dict[int, list[str]] = {}
+    item_totals: dict[int, int] = {}
+    for c in chests:
+        c_label = chest_display_name(c)
+        for it in c.get("items") or []:
+            iid = int(it["id"])
+            qty = int(it["stack"])
+            item_totals[iid] = item_totals.get(iid, 0) + qty
+            locs = item_locs.setdefault(iid, [])
+            if len(locs) < 2:
+                locs.append(f"{c_label}")
+
+    final_id = recipe["final_id"]
+    final_qty = item_totals.get(final_id, 0)
+
+    lines: list[str] = []
+    have_count = 0
+    for iid, label in recipe["ingredients"]:
+        qty = item_totals.get(iid, 0)
+        if qty > 0:
+            have_count += 1
+            where = ", ".join(item_locs.get(iid, []))
+            lines.append(f"✅ **{label}** (`{qty}×`) — _{where}_")
+        else:
+            lines.append(f"⬜ {label}")
+
+    header = (
+        f"🎉 **¡Ya tienes {final_qty}× {recipe['title']} en cofres!**\n\n"
+        if final_qty > 0
+        else f"Progreso en cofres: **{have_count}/{len(recipe['ingredients'])}** ingredientes\n\n"
+    )
+    embed = discord.Embed(
+        title=f"🧪 Tracker de crafteo: {recipe['title']}",
+        description=header + "\n".join(lines),
+        color=0x57F287 if final_qty > 0 else 0xF1C40F,
+    )
+    embed.set_footer(text=f"Escaneados {len(chests)} cofres en {filename} (último respaldo .wld)")
+    await interaction.followup.send(embed=embed)
 
 
 if __name__ == "__main__":
